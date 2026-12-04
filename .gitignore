@@ -23,4 +23,3 @@ file.txt
 # SLURM and runtime logs
 *.out
 *.err
-/full_domain_plot_scripts/
