@@ -402,6 +402,7 @@ contains
                    QC      , SOLDN   , LWDN    ,                               & ! IN : Forcing
 	           PRCPCONV, PRCPNONC, PRCPSHCV, PRCPSNOW, PRCPGRPL, PRCPHAIL, & ! IN : Forcing
                    TBOT    , CO2AIR  , O2AIR   , FOLN    , FICEOLD , ZLVL    , & ! IN : Forcing
+                   ALB_PREV,                                                   & ! IN :previous surface albedo
                    ALBOLD  , SNEQVO  ,                                         & ! IN/OUT :
                    STC     , SH2O    , SMC     , TAH     , EAH     , FWET    , & ! IN/OUT :
                    CANLIQ  , CANICE  , TV      , TG      , QSFC    , QSNOW   , & ! IN/OUT :
@@ -493,7 +494,7 @@ contains
   REAL                           , INTENT(IN)    :: SHDMAX  !yearly max vegetation fraction
   REAL, DIMENSION(1:NSOIL), INTENT(IN) :: HDIV ! #HB
 !jref:end
-
+  REAL                           , INTENT(IN)    :: ALB_PREV ! Stored broadband surface albedo
 !#ifdef WRF_HYDRO
   REAL                           , INTENT(INOUT)    :: sfcheadrt
 !#endif
@@ -704,6 +705,8 @@ contains
 
   REAL :: FB
 
+  REAL                                :: ALB_REFL ! Surface albedo used for terrain reflection
+
   ! INTENT (OUT) variables need to be assigned a value.  These normally get assigned values
   ! only if DVEG == 2.
   nee = 0.0
@@ -717,9 +720,15 @@ contains
 ! --------------------------------------------------------------------------------------------------
 ! re-process atmospheric forcing
 
+   ALB_REFL = ALB_PREV ! Ben: use stored surface albedo
+   ! Safeguard against invalid or uninitialized albedo
+   IF (.NOT. (ALB_REFL >= 0.0 .AND. ALB_REFL <= 1.0)) THEN
+      ALB_REFL = 0.20
+   ENDIF
+
    CALL ATM (parameters,SFCPRS  ,SFCTMP   ,Q2      ,                            &
              PRCPCONV, PRCPNONC,PRCPSHCV,PRCPSNOW,PRCPGRPL,PRCPHAIL, &
-             SOLDN   ,LWDN, COSZ     ,   AZIM,   ALBOLD, SVF, TVF, SLOPE, ASPECT, SDELEV, SW_ELEV_DELTA, SWDN_TOA, SWDN_3D, LWDN_3D, &
+             SOLDN   ,LWDN, COSZ     ,   AZIM,   ALBOLD, ALB_REFL, SVF, TVF, SLOPE, ASPECT, SDELEV, SW_ELEV_DELTA, SWDN_TOA, SWDN_3D, LWDN_3D, &
              SWDN_3D_DIR, SWDN_3D_DIF, SWDN_3D_REFL, &
              hor_n, hor_e, hor_s, hor_w, hor_ne, hor_se, hor_sw, hor_nw, & ! IN: horizon angles
               THAIR   ,QAIR    ,                   &
@@ -911,7 +920,7 @@ contains
 
   SUBROUTINE ATM (parameters,SFCPRS  ,SFCTMP   ,Q2      ,                             &
                   PRCPCONV,PRCPNONC ,PRCPSHCV,PRCPSNOW,PRCPGRPL,PRCPHAIL , &
-                  SOLDN   ,LWDN, COSZ, AZIM, ALBOLD, SVF, TVF, SLOPE, ASPECT, SDELEV, SW_ELEV_DELTA, SWDN_TOA, SWDN_3D, LWDN_3D, &
+                  SOLDN   ,LWDN, COSZ, AZIM, ALBOLD, ALB_REFL, SVF, TVF, SLOPE, ASPECT, SDELEV, SW_ELEV_DELTA, SWDN_TOA, SWDN_3D, LWDN_3D, &
                   SWDN_3D_DIR, SWDN_3D_DIF, SWDN_3D_REFL, &
                   hor_n, hor_e, hor_s, hor_w, hor_ne, hor_se, hor_sw, hor_nw, & ! IN: horizon angles
                   THAIR   ,QAIR    ,                    &
@@ -939,6 +948,7 @@ contains
   REAL                          , INTENT(IN)  :: COSZ   !cosine solar zenith angle [0-1]
   REAL                          , INTENT(IN)  :: AZIM   !solar azimuth angle [0-2pi]
   REAL                          , INTENT(IN)  :: ALBOLD  ! albedo at previous time step [to compute reflections]
+  REAL                          , INTENT(IN)  :: ALB_REFL ! Stored broadband surface albedo for terrain reflection
   REAL                          , INTENT(IN)  :: SVF ! sky view factor [-]
   REAL                          , INTENT(IN)  :: TVF ! terrain view factor[-]
   REAL                          , INTENT(IN)  :: SLOPE ! topo slope [-]
@@ -1150,17 +1160,14 @@ contains
            !COS_INC_OVER_COSZ = 0.0
            !ENDIF
 
-           ! Test: fineTOP-inspired 5-degree solar elevation threshold
-
+           ! Bound direct radiation incidence correction above 5 degrees
+           ! Use PP incidence ratio at low solar elevations
            IF (COSZ > 0.0872) THEN
                ! Solar elevation above approximately 5 degrees
-               COS_INC_OVER_COSZ = MIN(5.0, MAX(0.0, COS_INC/COSZ))
+               COS_INC_OVER_COSZ = MIN(5.0, MAX(0.2, COS_INC/COSZ))
 
-           ELSE IF (COSZ > 0.001) THEN
-               ! Solar elevation below approximately 5 degrees
-                COS_INC_OVER_COSZ = MIN(2.0, MAX(0.0, COS_INC/COSZ))
            ELSE
-               ! Sun at or below the numerical cutoff
+               ! Sun at or below the numerical 5 degrees cutoff
                 COS_INC_OVER_COSZ = 1.0
            ENDIF
        !ENDIF
@@ -1183,8 +1190,10 @@ contains
        IF (COS_INC < 0.0) THEN
         ISSHADE = .true. ! SLOPE SELF SHADE.
        ENDIF
-      SW_REFL_DIF = ALBOLD * SOLAI * TVF / COS_SLOPE ! TODO: do it by band in ENERGY, use [current] albedo by band    !Ben added / COS_SLOPE for areas correction
-      SW_REFL_DIR = ALBOLD * SOLAD * TVF / COS_SLOPE        !Ben added / COS_SLOPE for areas correction
+      !SW_REFL_DIF = ALBOLD * SOLAI * TVF / COS_SLOPE ! TODO: do it by band in ENERGY, use [current] albedo by band    !Ben added / COS_SLOPE for areas correction
+      !SW_REFL_DIR = ALBOLD * SOLAD * TVF / COS_SLOPE        !Ben added / COS_SLOPE for areas correction
+      SW_REFL_DIF = ALB_REFL * SOLAI * TVF / COS_SLOPE
+      SW_REFL_DIR = ALB_REFL * SOLAD * TVF / COS_SLOPE
       IF (ISSHADE) THEN ! cast shade
         SOLAD = SW_REFL_DIR
       ELSE ! no shade
@@ -1202,8 +1211,13 @@ contains
        ! IF (COS_INC < 0.0) THEN
        !  ISSHADE = .true. ! SLOPE SELF SHADE.
        ! ENDIF
-      SW_REFL_DIF = ALBOLD * SOLAI * TVF / COS_SLOPE !!Ben added / COS_SLOPE for area correction  ! TODO: do it by band in ENERGY, use [current] albedo by band
-      SW_REFL_DIR = ALBOLD * SOLAD * TVF / COS_SLOPE  !Ben added / COS_SLOPE for areas correction
+      !SW_REFL_DIF = ALBOLD * SOLAI * TVF / COS_SLOPE !!Ben added / COS_SLOPE for area correction  ! TODO: do it by band in ENERGY, use [current] albedo by band
+      !SW_REFL_DIR = ALBOLD * SOLAD * TVF / COS_SLOPE  !Ben added / COS_SLOPE for areas correction
+
+      ! Ben: use broadband surface albedo
+      SW_REFL_DIF = ALB_REFL * SOLAI * TVF / COS_SLOPE
+      SW_REFL_DIR = ALB_REFL * SOLAD * TVF / COS_SLOPE
+
       IF (ISSHADE) THEN ! cast shade
         SOLAD = SW_REFL_DIR
       ELSE ! no shade

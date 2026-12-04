@@ -933,6 +933,7 @@ CONTAINS
             QC      , SWDN    , LWDN    ,                               & ! IN : Forcing
 	    PRCPCONV, PRCPNONC, PRCPSHCV, PRCPSNOW, PRCPGRPL, PRCPHAIL, & ! IN : Forcing
             TBOT    , CO2PP   , O2PP    , FOLN    , FICEOLD , Z_ML    , & ! IN : Forcing
+            ALBEDO(I,J)                                               , & ! Previous stored broadband surface albedo
             ALBOLD  , SNEQVO  ,                                         & ! IN/OUT : 
             STC     , SMH2O   , SMC     , TAH     , EAH     , FWET    , & ! IN/OUT : 
             CANLIQ  , CANICE  , TV      , TG      , QSFC1D  , QSNOW   , & ! IN/OUT : 
@@ -985,9 +986,15 @@ CONTAINS
              SMSTOT   (I,J)                = 0.0  ! [maintained as Noah consistency]
              SFCRUNOFF(I,J)                = SFCRUNOFF(I,J) + RUNSF * DT
              UDRUNOFF (I,J)                = UDRUNOFF(I,J)  + RUNSB * DT
-             IF ( SALB > -999 ) THEN
-                ALBEDO(I,J)                = SALB
+             !IF ( SALB > -999 ) THEN
+              !  ALBEDO(I,J)                = SALB
+             !ENDIF
+
+             ! Ben: retain only physically valid surface albedo
+             IF (SALB >= 0.0 .AND. SALB <= 1.0) THEN
+                ALBEDO(I,J) = SALB
              ENDIF
+
              SNOWC    (I,J)                = FSNO
              SMOIS    (I,      1:NSOIL,J)  = SMC   (      1:NSOIL)
              SH2O     (I,      1:NSOIL,J)  = SMH2O (      1:NSOIL)
@@ -1057,7 +1064,6 @@ CONTAINS
              SAGXY    (I,J)                = SAG
              RSSUNXY  (I,J)                = RSSUN
              RSSHAXY  (I,J)                = RSSHA
-             SWDN_3DXY(I,J)                = SWDN_3D
              SWDN_3DXY(I,J)                = SWDN_3D
              SWDN_3D_DIRXY(I,J)            = SWDN_3D_DIR
              SWDN_3D_DIFXY(I,J)            = SWDN_3D_DIF

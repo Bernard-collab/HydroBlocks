@@ -450,6 +450,7 @@ class HydroBlocks:
   self.noahmp.acsnow[:] = 0.0
   self.noahmp.sfcrunoff[:] = 0.0
   self.noahmp.udrunoff[:] = 0.0
+  self.noahmp.albedo[:] = 0.20  # Ben: initial broadband surface albedo
   self.noahmp.deeprech[:] = 0.0
   self.noahmp.rech[:] = 0.0
   self.noahmp.rechclim[:] = 0.0
@@ -1244,6 +1245,7 @@ class HydroBlocks:
   tmp['stc'] = np.copy(NOAH.stc[:,3]) #K
   tmp['tv'] = np.copy(NOAH.tv) #K
   tmp['salb'] = np.copy(NOAH.albedo) 
+  tmp['albold'] = np.copy(NOAH.albold) #Dimesionless
   tmp['fsa'] = np.copy(NOAH.fsa) #W/m2
   tmp['canliq'] = np.copy(NOAH.canliq) #W/m2
   tmp['canice'] = np.copy(NOAH.canice) #W/m2
@@ -1466,6 +1468,7 @@ class HydroBlocks:
              'stc':{'description': 'Snow/soil temperature','units':'K','dims':('time','hru',),'precision':2},
              'tv':{'description': 'Canopy temperature','units':'K','dims':('time','hru',),'precision':2},
              'salb':{'description':'Land surface albedo','units':' ','dims':('time','hru',),'precision':8},
+             'albold':{'description':'Snow albedo state','units':'1','dims':('time','hru',),'precision':8},
              'fsa':{'description':'Total absorbed solar radiation','units':'W/m2','dims':('time','hru',),'precision':4},
              'canliq':{'description':'Canopy liquid water content','units':'mm','dims':('time','hru',),'precision':4},
              'canice':{'description':'Canopy ice water content','units':'mm','dims':('time','hru',),'precision':4},
