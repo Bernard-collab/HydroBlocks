@@ -6,6 +6,7 @@ SNODAS seasonal files do not identify missing individual observation dates.
 """
 import argparse
 import calendar
+import csv
 import glob
 import os
 from datetime import datetime
@@ -19,6 +20,7 @@ import numpy as np
 from rasterio.crs import CRS
 from rasterio.transform import from_bounds
 from rasterio.warp import Resampling, reproject
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 plt.rcParams.update({'font.size': 15, 'axes.titlesize': 17, 'axes.titleweight': 'bold',
                      'axes.labelsize': 15, 'xtick.labelsize': 13, 'ytick.labelsize': 13})
@@ -28,6 +30,7 @@ CODES = dict(zip(SEASONS, ('DJF', 'MAM', 'JJA', 'SON')))
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--edir', required=True)
+    p.add_argument('--edir-pp', required=True)
     p.add_argument('--snodas-file', default='/scratch/alpine/battobrah@xsede.org/HB_NMP_full_domain_comparison_data/snodas_swe_seasonal_30arcsec.nc')
     p.add_argument('--snodas-crs', required=True, help='Verified source CRS; missing from the seasonal file')
     p.add_argument('--start-year', type=int, default=2014)
@@ -88,32 +91,37 @@ def read_snodas(args, index, lon, lat):
     return destination[::-1]
 
 def process_season(task):
-    args, year, season, index, ndays, files, native_lon, native_lat = task
+    args, year, season, index, ndays, files, pp_files, native_lon, native_lat = task
     lon, lat = np.sort(native_lon), np.sort(native_lat)
     xo, yo = np.argsort(native_lon), np.argsort(native_lat)
     expected = sum(calendar.monthrange(year, month)[1] for month in SEASONS[season])
     if len(files) != expected or ndays != expected:
         print(f'Warning: {year} {CODES[season]} uses available days; model={len(files)}/{expected}, SNODAS={ndays}/{expected}', flush=True)
-    total = np.zeros((lat.size, lon.size)); count = np.zeros_like(total, dtype=int)
-    for filename in files:
+    total = np.zeros((2, lat.size, lon.size)); count = np.zeros(total.shape[1:], dtype=int)
+    def daily_mean(filename):
         with nc.Dataset(filename) as ds:
-            if not np.array_equal(ds.variables['lon'][:], native_lon) or not np.array_equal(ds.variables['lat'][:], native_lat):
-                raise ValueError(f'Model grid changes: {filename}')
+            x, y = grid(ds.variables['lon'][:]), grid(ds.variables['lat'][:])
+            if not np.array_equal(np.sort(x), lon) or not np.array_equal(np.sort(y), lat):
+                raise ValueError(f'Model grids differ: {filename}')
             v = ds.variables['swe']
             dims = [d.lower() for d in v.dimensions]
             axes = [next(i for i,d in enumerate(dims) if d in names)
                     for names in (('t','time'), ('lat','latitude','y'), ('lon','longitude','x'))]
-            values = np.transpose(clean(v, slice(None)), axes)[:, yo, :][:, :, xo]
-        # Give each available model day equal weight, retaining zero SWE.
+            values = np.transpose(clean(v, slice(None)), axes)[:, np.argsort(y), :][:, :, np.argsort(x)]
         valid = np.isfinite(values); n = valid.sum(axis=0)
-        daily = np.full(total.shape, np.nan)
+        daily = np.full(count.shape, np.nan)
         np.divide(np.where(valid, values, 0).sum(axis=0), n, out=daily, where=n > 0)
-        good = np.isfinite(daily); total += np.where(good, daily, 0); count += good
-    model = np.full(total.shape, np.nan)
-    np.divide(total, count, out=model, where=count > 0)
+        return daily
+    for f3, fp in zip(files, pp_files):
+        d3, dp = daily_mean(f3), daily_mean(fp)
+        good = np.isfinite(d3) & np.isfinite(dp)
+        total[0] += np.where(good, d3, 0)
+        total[1] += np.where(good, dp, 0)
+        count += good
+    model, pp = np.divide(total, count, out=np.full_like(total, np.nan), where=count > 0)
     satellite = read_snodas(args, index, lon, lat)
     print(f'{year} {CODES[season]}: model files={len(files)}/{expected}; SNODAS inputs={ndays}/{expected}', flush=True)
-    return year, season, model, satellite, expected
+    return year, season, model, pp, satellite, expected
 
 def read_seasonal_means(args):
     folder = os.path.join(args.edir, 'postprocess', 'output_dir')
@@ -122,6 +130,11 @@ def read_seasonal_means(args):
         try: date = datetime.strptime(os.path.basename(filename), '%Y%m%d.nc')
         except ValueError: continue
         if args.start_year <= date.year <= args.end_year: files[date] = filename
+    pp_folder = os.path.join(args.edir_pp, 'postprocess', 'output_dir')
+    pp_files = {d: os.path.join(pp_folder, os.path.basename(f)) for d, f in files.items()}
+    pp_files = {d:f for d,f in pp_files.items() if os.path.isfile(f)}
+    print(f'Common model days: {len(pp_files)}/{len(files)}', flush=True)
+    files = {d:f for d,f in files.items() if d in pp_files}
     if not files: raise FileNotFoundError('No model daily files within requested years')
     with nc.Dataset(next(iter(files.values()))) as ds:
         native_lon, native_lat = grid(ds.variables['lon'][:]), grid(ds.variables['lat'][:])
@@ -140,14 +153,14 @@ def read_seasonal_means(args):
         if key in seen: raise ValueError(f'Duplicate SNODAS season {key}')
         seen.add(key)
         selected = [f for d,f in files.items() if d.year == year and d.month in SEASONS[season]]
-        if selected: tasks.append((args, int(year), season, i, int(ndays), selected, native_lon, native_lat))
+        if selected: tasks.append((args, int(year), season, i, int(ndays), selected, [pp_files[d] for d in files if d.year == year and d.month in SEASONS[season]], native_lon, native_lat))
     shape = (lat.size, lon.size)
-    sums = {k:{s:np.zeros(shape) for s in SEASONS} for k in ('model','satellite')}
+    sums = {k:{s:np.zeros(shape) for s in SEASONS} for k in ('model','pp','satellite')}
     weights = {s:np.zeros(shape) for s in SEASONS}
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for year, season, model, satellite, days in pool.map(process_season, tasks, chunksize=1):
-            valid = np.isfinite(model) & np.isfinite(satellite)
-            for key, a in (('model',model), ('satellite',satellite)):
+        for year, season, model, pp, satellite, days in pool.map(process_season, tasks, chunksize=1):
+            valid = np.isfinite(model) & np.isfinite(pp) & np.isfinite(satellite)
+            for key, a in (('model',model), ('pp',pp), ('satellite',satellite)):
                 sums[key][season] += np.where(valid, a*days, 0)
             weights[season] += np.where(valid, days, 0)
     means = {k:{} for k in sums}
@@ -156,7 +169,7 @@ def read_seasonal_means(args):
             a = np.full(shape, np.nan)
             np.divide(sums[key][season], weights[season], out=a, where=weights[season] > 0)
             means[key][season] = a
-    return lon, lat, means['model'], means['satellite']
+    return lon, lat, means['model'], means['pp'], means['satellite']
 
 def comparison(model, satellite):
     valid = np.isfinite(model) & np.isfinite(satellite)
@@ -174,11 +187,11 @@ def comparison(model, satellite):
     return valid, difference, md, mad, rmse, correlation
 
 
-def plot_maps(args, lon, lat, model, satellite, output):
+def plot_maps(args, lon, lat, model, pp, satellite, output, combined=False):
     #paired_values = [a[np.isfinite(a)] for data in (model, satellite) for a in data.values()]
     #maximum = max((a.max() for a in paired_values if a.size), default=1.0)
     #swe_norm = colors.Normalize(0.0, max(float(maximum), 1.0))
-    swe_norm = colors.Normalize(0.0, 1000.0)
+    swe_norm = colors.Normalize(0.0, 300.0)
     differences = [comparison(model[season], satellite[season])[1] for season in SEASONS]
     retained = [values for values in differences if values.size]
     if not retained:
@@ -193,7 +206,9 @@ def plot_maps(args, lon, lat, model, satellite, output):
         vmin=-limit, vcenter=0.0, vmax=limit
     )
     extend = 'both' if actual_min < -limit and actual_max > limit else 'min' if actual_min < -limit else 'max' if actual_max > limit else 'neither'
-    figure, axes = plt.subplots(4, 3, figsize=(15, 19), sharex=True, sharey=True)
+    #figure, axes = plt.subplots(4, 4 if combined else 3, figsize=(20 if combined else 15, 19))
+    figure, axes = plt.subplots(4, 4 if combined else 3, figsize=(20 if combined else 15, 19), gridspec_kw={"width_ratios": [1.2, 1.2, 1.2, 1.0] if combined else [1, 1, 1]})
+    bin_edges = histogram_edges(model, pp, satellite) if combined else None
     for row, season in enumerate(SEASONS):
         valid, _, _, _, _, _ = comparison(
             model[season], satellite[season]
@@ -202,9 +217,9 @@ def plot_maps(args, lon, lat, model, satellite, output):
         satellite_map = np.where(valid, satellite[season], np.nan)
         difference_map = np.where(valid, model[season] - satellite[season], np.nan)
         panels = (
-            (model_map, "HB-NMP 3d SWE", "Blues", swe_norm, "SWE [mm]"),
+            (model_map, "HB-NMP 3D SWE", "Blues", swe_norm, "SWE [mm]"),
             (satellite_map, "SNODAS SWE", "Blues", swe_norm, "SWE [mm]"),
-            (difference_map, "3d - SNODAS", "RdBu_r", difference_norm, "Difference [mm]"),
+            (difference_map, "3D - SNODAS", "RdBu_r", difference_norm, r"$\Delta$SWE [mm]"),
         )
         for column, (values, title, cmap, norm, label) in enumerate(panels):
             axis = axes[row, column]
@@ -212,67 +227,109 @@ def plot_maps(args, lon, lat, model, satellite, output):
             axis.set_title(f"{season}: {title}")
             axis.set_xlabel("Longitude [°]")
             axis.set_ylabel("Latitude [°]")
-            figure.colorbar(image, ax=axis, label=label, shrink=0.86, extend=extend if column == 2 else 'max')
-    figure.tight_layout()
+            axis.set_xticks(np.arange(-114, -103, 2))
+            axis.set_yticks(np.arange(34, 45, 2))
+            axis.set_aspect("equal")
+            #figure.colorbar(image, ax=axis, label=label, shrink=1.0, extend=extend if column == 2 else 'max')
+            divider = make_axes_locatable(axis)
+            cax = divider.append_axes("right", size="5%", pad=0.08)
+            #figure.colorbar(image, cax=cax, label=label, extend=extend if column == 2 else 'max')
+            cbar = figure.colorbar(image, cax=cax, extend=extend if column == 2 else 'max')
+            cbar.set_label(label, labelpad=1)
+        if combined:
+            draw_histogram(axes[row, 3], season, model[season], pp[season], satellite[season], bin_edges)
+    #figure.tight_layout()
+    #figure.tight_layout(w_pad=axis.set_ylabel('Probability density'))
+    figure.tight_layout(w_pad=0.5, h_pad=0.5)
     figure.savefig(output, dpi=args.dpi, bbox_inches="tight", facecolor="white")
     plt.close(figure)
     print(f"Saved: {output}", flush=True)
 
-def plot_histograms(args, model, satellite, output):
-    figure, axes = plt.subplots(2, 2, figsize=(11, 9))
+def percentage_difference(model, satellite):
+    valid = np.isfinite(model) & np.isfinite(satellite)
+    reference = satellite[valid]
+    denominator = np.sum(reference)
+    scale = np.sum(np.abs(reference))
+    if scale > 0 and abs(denominator) > 1e-6 * scale:
+        return float(100 * np.sum(model[valid] - reference) / denominator)
+    return np.nan
 
-    # Common 10-mm bins across all seasons.
-    all_diff = np.concatenate([
-        comparison(model[s], satellite[s])[1] for s in SEASONS
-    ])
+
+def histogram_edges(model, pp, satellite):
+    all_diff = np.concatenate([comparison(run[s], satellite[s])[1]
+                               for run in (model, pp) for s in SEASONS])
     if not all_diff.size:
-        raise ValueError("No valid paired SWE values")
+        raise ValueError('No valid paired SWE values')
+    return np.arange(np.floor(all_diff.min()/10)*10,
+                     np.ceil(all_diff.max()/10)*10 + 20, 10)
 
-    bin_edges = np.arange(
-        np.floor(all_diff.min() / 10) * 10,
-        np.ceil(all_diff.max() / 10) * 10 + 20,
-        10
-    )
 
+def draw_histogram(axis, season, model, pp, satellite, bin_edges):
+    _, difference, md, mad, rmse, correlation = comparison(model, satellite)
+    pp_diff = comparison(pp, satellite)[1]
+    if not difference.size:
+        axis.set_title(f'{season}: no paired pixels', fontweight='bold')
+        axis.axis('off')
+        return
+    axis.hist(difference, bins=bin_edges, density=True, label='3D − SNODAS')
+    density, _ = np.histogram(pp_diff, bins=bin_edges, density=True)
+    centers = (bin_edges[:-1] + bin_edges[1:])/2
+    axis.plot(centers, density, color='gray', linewidth=2, label='PP − SNODAS')
+    axis.set_xlim(-200, 200)
+    axis.set_xticks([-200, -100, 0, 100, 200])
+    axis.axvline(md, color='darkred', linestyle='dashed', linewidth=4)
+    r_text = f'{correlation:.3f}' if np.isfinite(correlation) else 'NA'
+    #pct = percentage_difference(model, satellite)
+    #pct_text = f'{pct:+.2f}%' if np.isfinite(pct) else 'NA'
+    axis.text(0.98, 0.98,
+              f'MD = {md:.3f}\nMAD = {mad:.3f}\nRMSE = {rmse:.3f}\n'
+              #f'r = {r_text}\nn = {difference.size:,}\nΔ% = {pct_text}',
+              f'r = {r_text}\nn = {difference.size:,}',
+
+              transform=axis.transAxes, ha='right', va='top', fontsize=10,
+              bbox={'boxstyle':'round', 'facecolor':'lightgray', 'edgecolor':'black', 'alpha':0.6})
+    axis.set_title(season, fontweight='bold')
+    axis.set_xlabel(r"$\Delta$SWE  [mm]")
+    axis.set_ylabel('Probability density', labelpad=1)
+    axis.legend(loc='upper left', fontsize=9)
+
+
+def plot_histograms(args, model, pp, satellite, output):
+    figure, axes = plt.subplots(2, 2, figsize=(11, 9))
+    bin_edges = histogram_edges(model, pp, satellite)
     for axis, season in zip(axes.ravel(), SEASONS):
-        _, difference, md, mad, rmse, correlation = comparison(
-            model[season], satellite[season]
-        )
-        if difference.size == 0:
-            axis.set_title(f"{season}: no paired pixels", fontweight="bold")
-            axis.axis("off")
-            continue
-        axis.hist(difference, bins=bin_edges, density=True)
-        axis.set_xlim(-200, 200)
-        axis.set_xticks([-200, -100, 0, 100, 200])
-        axis.axvline(md, color="darkred", linestyle="dashed", linewidth=4)
-        r_text = f"{correlation:.3f}" if np.isfinite(correlation) else "NA"
-        axis.text(
-            0.98, 0.98,
-            f"MD = {md:.3f}\nMAD = {mad:.3f}\nRMSE = {rmse:.3f}\n"
-            f"r = {r_text}\nn = {difference.size:,}",
-            transform=axis.transAxes, ha="right", va="top", fontsize=10,
-            bbox={"boxstyle": "round", "facecolor": "lightgray",
-                  "edgecolor": "black", "alpha": 0.6},
-        )
-        axis.set_title(season, fontweight="bold")
-        axis.set_xlabel("HB-NMP 3D − SNODAS SWE [mm]")
-        axis.set_ylabel("Probability density")
+        draw_histogram(axis, season, model[season], pp[season], satellite[season], bin_edges)
     figure.tight_layout()
-    figure.savefig(output, dpi=args.dpi, bbox_inches="tight", facecolor="white")
+    figure.savefig(output, dpi=args.dpi, bbox_inches='tight', facecolor='white')
     plt.close(figure)
-    print(f"Saved: {output}", flush=True)
+    print(f'Saved: {output}', flush=True)
 
+
+def write_metrics(model, pp, satellite, output):
+    with open(output, 'w', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['season','model','unit','mean_model','mean_obs','MD','MAD','RMSE','r','n','delta_pct'])
+        for season in SEASONS:
+            for name, run in [('3D', model), ('PP', pp)]:
+                valid, diff, md, mad, rmse, r = comparison(run[season], satellite[season])
+                writer.writerow([season, name, 'mm', np.mean(run[season][valid]) if diff.size else np.nan,
+                                 np.mean(satellite[season][valid]) if diff.size else np.nan,
+                                 md, mad, rmse, r, diff.size, percentage_difference(run[season], satellite[season])])
+    print(f'Saved: {output}', flush=True)
 
 
 def main():
     args = arguments()
     os.makedirs(args.outdir, exist_ok=True)
     print(f'Model: {args.edir}\nSNODAS: {args.snodas_file}\nYears: {args.start_year}–{args.end_year}\nSource CRS supplied: {args.snodas_crs}', flush=True)
-    lon, lat, model, satellite = read_seasonal_means(args)
+    lon, lat, model, pp, satellite = read_seasonal_means(args)
     stem = f'SWE_SNODAS_{args.start_year}_{args.end_year}'
-    plot_maps(args, lon, lat, model, satellite, os.path.join(args.outdir, f'seasonal_maps_{stem}.png'))
-    plot_histograms(args, model, satellite, os.path.join(args.outdir, f'seasonal_histograms_{stem}.png'))
+    #plot_maps(args, lon, lat, model, pp, satellite, os.path.join(args.outdir, f'seasonal_maps_{stem}.png'))
+    #plot_histograms(args, model, pp, satellite, os.path.join(args.outdir, f'seasonal_histograms_{stem}.png'))
+
+    # Generate only the combined 4 x 4 figure
+    plot_maps(args, lon, lat, model, pp, satellite, os.path.join(args.outdir, f'seasonal_combined_{stem}.png'), combined=True)
+    write_metrics(model, pp, satellite, os.path.join(args.outdir, f'seasonal_metrics_{stem}.csv'))
 
 if __name__ == '__main__':
     main()

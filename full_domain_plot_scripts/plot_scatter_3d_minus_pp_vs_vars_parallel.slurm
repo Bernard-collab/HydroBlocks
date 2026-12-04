@@ -18,13 +18,14 @@ module load anaconda
 
 CONDA_ENV=/projects/battobrah@xsede.org/software/anaconda/envs/HB3
 REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
-SCRIPT="$REPO/plot_scatter_3d_minus_pp_vs_vars_parallel.py"
+SCRIPT="$REPO/full_domain_plot_scripts/plot_scatter_3d_minus_pp_vs_vars_parallel.py"
 
-EDIR_3D=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test
+EDIR_3D=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final
 
-EDIR_PP=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test
+EDIR_PP=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final
 
-OUTDIR=/scratch/alpine/battobrah@xsede.org/HydroBlocks_Enrico_dev/validation_plots/terrain_scatter
+OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/terrain_scatter
+
 
 export PATH="$CONDA_ENV/bin:$PATH"
 export LD_LIBRARY_PATH="$CONDA_ENV/lib:${LD_LIBRARY_PATH:-}"

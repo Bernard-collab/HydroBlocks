@@ -31,11 +31,11 @@ REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
 
 SCRIPT="$REPO/full_domain_plot_scripts/plot_postprocessed_smc_vs_smap_am.py"
 
-EDIR=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test
-
+EDIR=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new
+EDIR_PP=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new
 SMAP_DIR="/scratch/alpine/battobrah@xsede.org/HB_NMP_full_domain_comparison_data/smap_domain_extract"
 
-OUTDIR=/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS/SMAP_comparison
+OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/new_SMC_3D_vs_SMAP_comparison
 
 cd "$REPO"
 
@@ -51,6 +51,7 @@ echo "Output: $OUTDIR"
 
 "$CONDA_PREFIX/bin/python" "$SCRIPT" \
   --edir "$EDIR" \
+  --edir-pp "$EDIR_PP" \
   --smap-dir "$SMAP_DIR" \
   --workers "$SLURM_CPUS_PER_TASK" \
   --start-year 2016 \

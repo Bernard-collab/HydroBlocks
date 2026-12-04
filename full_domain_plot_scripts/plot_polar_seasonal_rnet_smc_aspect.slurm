@@ -6,7 +6,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=240G
-#SBATCH --time=03:00:00
+#SBATCH --time=08:00:00
 #SBATCH --output=logs/polar_seasonal-%j.out
 #SBATCH --error=logs/polar_seasonal-%j.err
 
@@ -41,13 +41,14 @@ SCRIPT="$REPO/full_domain_plot_scripts/plot_polar_seasonal_rnet_smc_aspect.py"
 
 SIMS=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations
 
-export HB_PATH_3D="$SIMS/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint"
-export HB_PATH_PP="$SIMS/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint"
+export HB_PATH_3D="$SIMS/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new"
+export HB_PATH_PP="$SIMS/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new"
 
-export HB_OUTDIR=/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS_midpoint/Polar_seasonal_Rnet_SMC_aspect
+export HB_OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/new_Polar_seasonal_Rnet_SMC_aspect
 
 export HB_START_YEAR=2014
-export HB_END_YEAR=2016
+export HB_END_YEAR=2024
+export HB_ALLOW_PARTIAL=0
 
 cd "$REPO"
 mkdir -p "$HB_OUTDIR"

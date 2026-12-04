@@ -35,17 +35,18 @@ export MKL_NUM_THREADS=1
 REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
 SCRIPT="$REPO/full_domain_plot_scripts/plot_postprocessed_swe_vs_snodas.py"
 
-EDIR=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint
+EDIR="/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new"
+EDIR_PP="/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new"
 
 SNODAS_FILE=/scratch/alpine/battobrah@xsede.org/HB_NMP_full_domain_comparison_data/snodas_swe_seasonal_30arcsec.nc
 
 # Enter the verified source CRS-confirm crs with enrico.
 SNODAS_CRS="EPSG:4326"
 
-OUTDIR=/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS_midpoint/3d_vs_SNODAS
+OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/new_SWE_3d_vs_SNODAS
 
 START_YEAR=2014
-END_YEAR=2016
+END_YEAR=2024
 
 cd "$REPO"
 mkdir -p "$OUTDIR" logs
@@ -58,6 +59,7 @@ fi
 echo "Python: $CONDA_ENV/bin/python"
 echo "Script: $SCRIPT"
 echo "3D experiment: $EDIR"
+echo "PP experiment: $EDIR_PP"
 echo "SNODAS: $SNODAS_FILE"
 echo "Source CRS: $SNODAS_CRS"
 echo "Years: $START_YEAR–$END_YEAR"
@@ -65,6 +67,7 @@ echo "Output: $OUTDIR"
 
 "$CONDA_ENV/bin/python" "$SCRIPT" \
   --edir "$EDIR" \
+  --edir-pp "$EDIR_PP" \
   --snodas-file "$SNODAS_FILE" \
   --snodas-crs "$SNODAS_CRS" \
   --start-year "$START_YEAR" \

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Seasonal HB-NMP TRAD versus monthly MODIS day/night LST.
 Model temperatures are interpolated to nominal local solar times.
-Both datasets use the same valid months and month-length weights.
+3D, PP and MODIS use the same valid months and month-length weights.
 Assumptions:
   * Model TRAD is in kelvin.
   * MODIS band 1 is daytime and band 2 is nighttime.
-  * Processed MODIS bands are already in Celsius.
+  * Processed MODIS bands are in Celsius or Kelvin, as specified by --modis-units.
+  * All comparison temperatures and differences are in Kelvin.
   * Monthly MODIS files have already undergone appropriate quality control.
 Monthly files cannot identify the satellite's valid individual days.
 """
 import argparse
+import copy
 import calendar
 import csv
 import glob
@@ -21,6 +23,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.colors as colors
 import matplotlib.pyplot as plt
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 import netCDF4 as nc
 import numpy as np
 import rasterio
@@ -33,11 +36,12 @@ PERIODS = ('day', 'night')
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--edir', required=True)
+    p.add_argument('--edir-pp', required=True)
     p.add_argument('--modis-dir', required=True)
     p.add_argument('--start-year', type=int, default=2014)
     p.add_argument('--end-year', type=int, default=2024)
     p.add_argument('--variable', default='trad')
-    p.add_argument('--modis-units', choices=('celsius',), required=True)
+    p.add_argument('--modis-units', choices=('celsius', 'kelvin'), required=True)
     p.add_argument('--day-local-hour', type=float, default=10.5)
     p.add_argument('--night-local-hour', type=float, default=22.5)
     p.add_argument('--assume-model-step-hours', type=float, default=None, help='Override the time coordinate: assume evenly spaced records starting at 00:00 UTC, e.g. 3 for three-hourly data')
@@ -180,8 +184,8 @@ def make_model_reader(args):
                 a, b = (values[k - 1, :, j], values[k, :, j])
                 valid = np.isfinite(a) & np.isfinite(b)
                 result[valid, j] = a[valid] * (1 - fraction) + b[valid] * fraction
-        # Convert model TRAD from Kelvin to Celsius; MODIS is already Celsius.
-        return result - 273.15
+        # Retain model TRAD in Kelvin.
+        return result
     return (lon, lat, sample)
 
 def model_month(args, sample, year, month, shape):
@@ -203,7 +207,7 @@ def model_month(args, sample, year, month, shape):
         results[period] = result
     return results
 
-def satellite_month(path, lon, lat):
+def satellite_month(path, lon, lat, modis_units):
     west, east = edges(lon)
     south, north = edges(lat)
     transform = from_bounds(west, south, east, north, len(lon), len(lat))
@@ -212,7 +216,10 @@ def satellite_month(path, lon, lat):
         if src.count < 2 or src.crs is None: raise ValueError(f'Need two bands and a CRS: {path}')
         for band, period in ((1, 'day'), (2, 'night')):
             values = src.read(band, masked=True).astype(float).filled(np.nan)
-            values[~np.isfinite(values) | (values <= -100) | (values >= 100)] = np.nan
+            if modis_units == "celsius":
+                values += 273.15
+            # Preserve the original MODIS validity range, expressed in Kelvin.
+            values[~np.isfinite(values) | (values <= 173.15) | (values >= 373.15)] = np.nan
             destination = np.full((len(lat), len(lon)), np.nan)
             # Average MODIS pixels onto the model grid.
             reproject(source=values, destination=destination, src_transform=src.transform, src_crs=src.crs, dst_transform=transform, dst_crs='EPSG:4326', src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.average)
@@ -223,21 +230,28 @@ def satellite_month(path, lon, lat):
 def seasonal_means(args):
     records = satellite_records(args)
     lon, lat, sample = make_model_reader(args)
+    pp_args = copy.copy(args)
+    pp_args.edir = args.edir_pp
+    plon, plat, pp_sample = make_model_reader(pp_args)
+    if not (np.array_equal(lon, plon) and np.array_equal(lat, plat)):
+        raise ValueError('3D and PP grids differ')
     shape = (len(lat), len(lon))
-    sums = {dataset: {p: {s: np.zeros(shape) for s in SEASONS} for p in PERIODS} for dataset in ('model', 'satellite')}
+    sums = {dataset: {p: {s: np.zeros(shape) for s in SEASONS} for p in PERIODS} for dataset in ('model', 'pp', 'satellite')}
     weights = {p: {s: np.zeros(shape) for s in SEASONS} for p in PERIODS}
     for number, (year, month, path) in enumerate(records, 1):
         season = next((s for s, months in SEASONS.items() if month in months))
         days = calendar.monthrange(year, month)[1]
-        observed = satellite_month(path, lon, lat)
+        observed = satellite_month(path, lon, lat, args.modis_units)
         simulated = model_month(args, sample, year, month, shape)
+        pp = model_month(args, pp_sample, year, month, shape)
         for period in PERIODS:
-            model_valid = np.isfinite(simulated[period])
+            model_valid = np.isfinite(simulated[period]) & np.isfinite(pp[period])
             modis_valid = np.isfinite(observed[period])
             print(f'{year}-{month:02d} {period}: model={int(model_valid.sum())}, MODIS={int(modis_valid.sum())}, paired={int((model_valid & modis_valid).sum())}', flush=True)
             # Pair valid monthly means and weight both datasets by month length.
             paired = model_valid & modis_valid
             sums['model'][period][season] += np.where(paired, simulated[period] * days, 0)
+            sums['pp'][period][season] += np.where(paired, pp[period] * days, 0)
             sums['satellite'][period][season] += np.where(paired, observed[period] * days, 0)
             weights[period][season] += np.where(paired, days, 0)
         print(f'Processed {number}/{len(records)}: {year}-{month:02d}', flush=True)
@@ -278,52 +292,66 @@ def plot_maps(args, lon, lat, maps, period):
     limit = max(np.abs(difference_values).max(), 1e-06)
     tnorm = colors.Normalize(low, high)
     dnorm = colors.TwoSlopeNorm(vmin=-limit, vcenter=0, vmax=limit)
-    fig, axes = plt.subplots(4, 3, figsize=(15, 19), sharex=True, sharey=True)
+    fig, axes = plt.subplots(4, 4, figsize=(20, 19), gridspec_kw={"width_ratios": [1.2, 1.2, 1.2, 1.0]})
     for row, season in enumerate(SEASONS):
         paired = np.isfinite(model[season]) & np.isfinite(observed[season])
-        panels = ((model[season], 'HB-NMP TRAD', 'RdYlBu_r', tnorm), (observed[season], 'MODIS LST', 'RdYlBu_r', tnorm), (model[season] - observed[season], 'HB-NMP − MODIS', 'RdBu_r', dnorm))
+        panels = ((model[season], 'HB-NMP 3D TRAD', 'RdYlBu_r', tnorm), (observed[season], 'MODIS LST', 'RdYlBu_r', tnorm), (model[season] - observed[season], '3D − MODIS', 'RdBu_r', dnorm))
         for col, (values, heading, cmap, norm) in enumerate(panels):
             ax = axes[row, col]
             image = ax.pcolormesh(lon, lat, np.where(paired, values, np.nan), cmap=cmap, norm=norm, shading='auto')
             ax.set_title(f'{season}: {heading}')
             ax.set_xlabel('Longitude [°]')
             ax.set_ylabel('Latitude [°]')
-            fig.colorbar(image, ax=ax, shrink=0.86, label='Difference [°C]' if col == 2 else 'LST [°C]', extend='neither')
-    fig.tight_layout()
-    path = os.path.join(args.outdir, f'seasonal_{period}_TRAD_MODIS_difference_{args.start_year}_{args.end_year}.png')
-    fig.savefig(path, dpi=args.dpi, bbox_inches='tight')
+            ax.set_xticks(np.arange(-114, -103, 2))
+            ax.set_yticks(np.arange(34, 45, 2))
+            ax.set_aspect('equal')
+            divider = make_axes_locatable(ax)
+            cax = divider.append_axes('right', size='5%', pad=0.08)
+            fig.colorbar(image, cax=cax, label=(r'$\Delta$TRAD [K]' if col == 2 else ('TRAD [K]' if col == 0 else 'LST [K]')))
+        draw_histogram(axes[row, 3], args, maps, period, season)
+    fig.tight_layout(w_pad=0.3)
+    path = os.path.join(args.outdir, f'seasonal_{period}_TRAD_MODIS_combined_{args.start_year}_{args.end_year}.png')
+    fig.savefig(path, dpi=args.dpi, bbox_inches='tight', facecolor='white')
     plt.close(fig)
     print('Saved:', path, flush=True)
 
-def plot_histograms(args, maps):
-    fig, axes = plt.subplots(2, 4, figsize=(20, 10))
-    rows = []
-    for row, period in enumerate(PERIODS):
-        for col, season in enumerate(SEASONS):
-            ax = axes[row, col]
-            diff, md, mad, rmse, r = metrics(maps['model'][period][season], maps['satellite'][period][season])
-            rows.append((period, season, md, mad, rmse, r, diff.size))
-            if not diff.size:
-                ax.set_title(f'{season}: no paired cells')
-                ax.axis('off')
-                continue
-            ax.hist(diff, bins=args.bins, density=True)
-            ax.axvline(md, color='darkred', linestyle='--', linewidth=4)
-            rtext = f'{r:.3f}' if np.isfinite(r) else 'NA'
-            ax.text(0.98, 0.98, f'MD = {md:.2f} °C\nMAD = {mad:.2f} °C\nRMSE = {rmse:.2f} °C\nr = {rtext}\nn = {diff.size:,}', transform=ax.transAxes, ha='right', va='top', fontsize=10, bbox=dict(boxstyle='round', facecolor='lightgray', edgecolor='black', alpha=0.6))
-            ax.set_title(f'{season} – {period.capitalize()}')
-            ax.set_xlabel('HB-NMP − MODIS [°C]')
-            if col == 0:
-                ax.set_ylabel('Probability density')
-    fig.tight_layout()
-    path = os.path.join(args.outdir, f'seasonal_day_night_TRAD_MODIS_histograms_{args.start_year}_{args.end_year}.png')
-    fig.savefig(path, dpi=args.dpi, bbox_inches='tight')
-    plt.close(fig)
-    print('Saved:', path, flush=True)
-    with open(os.path.join(args.outdir, 'TRAD_MODIS_metrics.csv'), 'w', newline='') as fp:
+
+def draw_histogram(ax, args, maps, period, season):
+    observed = maps['satellite'][period][season]
+    diff, md, mad, rmse, r = metrics(maps['model'][period][season], observed)
+    pp_diff, *_ = metrics(maps['pp'][period][season], observed)
+    if not diff.size:
+        ax.set_title(f'{season}: no paired cells')
+        ax.axis('off')
+        return
+    bins = np.histogram_bin_edges(np.concatenate((diff, pp_diff)), bins=args.bins)
+    ax.hist(diff, bins=bins, density=True, color='C0', label='3D − MODIS')
+    density, _ = np.histogram(pp_diff, bins=bins, density=True)
+    ax.plot((bins[:-1] + bins[1:]) / 2, density, color='gray', linewidth=2, label='PP − MODIS')
+    ax.axvline(md, color='darkred', linestyle='--', linewidth=4)
+    rtext = f'{r:.3f}' if np.isfinite(r) else 'NA'
+    ax.text(0.98, 0.98, f'MD = {md:.3f}\nMAD = {mad:.3f}\nRMSE = {rmse:.3f}\nr = {rtext}\nn = {diff.size:,}', transform=ax.transAxes, ha='right', va='top', fontsize=10, bbox=dict(boxstyle='round', facecolor='lightgray', edgecolor='black', alpha=0.6))
+    ax.set_title(season, fontweight='bold')
+    ax.set_xlabel(r'$\Delta$TRAD [K]')
+    ax.set_ylabel('Probability density')
+    ax.legend(loc='upper left', fontsize=9, frameon=False)
+
+
+def write_metrics(args, maps):
+    path = os.path.join(args.outdir, f'TRAD_MODIS_metrics_{args.start_year}_{args.end_year}.csv')
+    with open(path, 'w', newline='') as fp:
         writer = csv.writer(fp)
-        writer.writerow(('period', 'season', 'MD_C', 'MAD_C', 'RMSE_C', 'r', 'n_grid_cells'))
-        writer.writerows(rows)
+        writer.writerow(('period', 'season', 'model', 'mean_model_K', 'mean_obs_K', 'MD_K', 'MAD_K', 'RMSE_K', 'r', 'n_grid_cells'))
+        for period in PERIODS:
+            for season in SEASONS:
+                observed = maps['satellite'][period][season]
+                for label, key in (('3D', 'model'), ('PP', 'pp')):
+                    model = maps[key][period][season]
+                    valid = np.isfinite(model) & np.isfinite(observed)
+                    diff, md, mad, rmse, r = metrics(model, observed)
+                    writer.writerow((period, season, label, np.mean(model[valid]) if diff.size else np.nan, np.mean(observed[valid]) if diff.size else np.nan, md, mad, rmse, r, diff.size))
+    print('Saved:', path, flush=True)
+
 
 def main():
     args = arguments()
@@ -332,6 +360,6 @@ def main():
     lon, lat, maps = seasonal_means(args)
     for period in PERIODS:
         plot_maps(args, lon, lat, maps, period)
-    plot_histograms(args, maps)
+    write_metrics(args, maps)
 if __name__ == '__main__':
     main()

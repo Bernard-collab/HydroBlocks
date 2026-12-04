@@ -30,8 +30,10 @@ REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
 SCRIPT="$REPO/full_domain_plot_scripts/plot_radiation_component_share_NS_contrast.py"
 SIMS=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations
 
-export HB_PATH_3D="$SIMS/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test"
-export HB_PATH_PP="$SIMS/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test"
+export HB_PATH_3D="$SIMS/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final"
+export HB_PATH_PP="$SIMS/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final"
+export HB_OUTDIR="/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/Radiation_component_share_NS_contrast"
+
 
 cd "$REPO"
 "$CONDA_ENV/bin/python" -u "$SCRIPT"

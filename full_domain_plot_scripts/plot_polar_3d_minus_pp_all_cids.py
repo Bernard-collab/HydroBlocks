@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Read-only raw-CID analysis: multi-year 3D downscaled minus PP downscaled. Requires numpy, netCDF4,
 rasterio, matplotlib. No simulation files are modified. Environment: HB_PATH_3D, HB_PATH_PP,
-HB_OUTDIR, SLURM_CPUS_PER_TASK, HB_TIME_CHUNK (default 128), HB_ALLOW_PARTIAL (default 0). Writes
+HB_OUTDIR, HB_START_YEAR, HB_END_YEAR, SLURM_CPUS_PER_TASK, HB_TIME_CHUNK (default 128), HB_ALLOW_PARTIAL (default 0). Writes
 four six-panel PNG figures (radiation/albedo and temperature/flux/snow). Stored model aspect is the
 default; HB_OUTDIR can override the output directory. Each run maps through its own zero-based HRU
-raster. All masks are required. Clocks must match file by file, and be strictly increasing across
-files. Means use common valid times per geographic HRU pair and per variable. Rnet requires both
+raster. All masks are required. A common period is selected across all CIDs within the requested years. Internal gaps
+are rejected; HB_STEP_HOURS defaults to 3. File partitioning may differ. Clock-read errors abort the scan. Means use common valid times per geographic HRU pair and per variable. Rnet requires both
 SWnet and LWnet valid. Finite -9999 and declared fills are excluded. Albedo and snow cover fraction
 outside [0,1] are excluded. SWE values are assumed to be mm water equivalent (kg m-2 is numerically
 identical). Temperature and flux values retain the output conventions; no sign reversal. Bins are
@@ -17,6 +17,8 @@ plotting cannot repair a completed simulation.
 """
 import os
 import glob
+from contextlib import ExitStack
+from datetime import datetime, timedelta
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import netCDF4 as nc
@@ -26,14 +28,23 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
 # model outputs (can be overridden from the job script with HB_PATH_PP / HB_PATH_3D)
-path_pp = os.environ.get("HB_PATH_PP", "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test/")
-path_3d = os.environ.get("HB_PATH_3D", "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test/")
+path_pp = os.environ.get("HB_PATH_PP", "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint/")
+path_3d = os.environ.get("HB_PATH_3D", "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint/")
 # output directory (override with HB_OUTDIR)
 outputdir = os.environ.get("HB_OUTDIR", "/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS/Polar_3D_minus_PP_model_aspect")
 os.makedirs(outputdir, exist_ok=True)
 # output files to average over (in output_data/<cid>/). "*.nc" = whole simulation;
 # use e.g. "2016-01-01.nc" to reproduce the original single-file analysis
 OUTPUT_FILES = "*.nc"
+START_YEAR = int(os.environ.get("HB_START_YEAR", "2014"))
+END_YEAR = int(os.environ.get("HB_END_YEAR", "2024"))
+if not 1 <= START_YEAR <= END_YEAR <= 9999:
+    raise ValueError("Require 1 <= HB_START_YEAR <= HB_END_YEAR <= 9999")
+YEAR_LABEL = f"{START_YEAR}_{END_YEAR}"
+STEP_HOURS = float(os.environ.get("HB_STEP_HOURS", "3"))
+if not np.isfinite(STEP_HOURS) or STEP_HOURS <= 0 or STEP_HOURS * 3600 != int(STEP_HOURS * 3600):
+    raise ValueError("HB_STEP_HOURS must be positive and resolve to whole seconds")
+STEP_SECONDS = int(STEP_HOURS * 3600)
 # HRU rasters use zero-based indices.
 # Aspect used for the aspect bins:
 #   "hru_xy" : each pixel takes its HRU's aspect, computed as the circular mean
@@ -121,52 +132,98 @@ def clean(var, start, end, albedo=False):
     return a
 
 
-def paired_means(cid, pairs):
-    """Mean differences on common valid timesteps for each geographic HRU pair. Require identical file
-    partitioning and strictly increasing matching clocks; fail explicitly rather than silently
-    averaging mismatched output periods.
-    """
-    paths = [path_3d, path_pp]
-    files = [sorted(glob.glob(os.path.join(p, "output_data", str(cid), OUTPUT_FILES))) for p in paths]
-    if not files[0] or not files[1] or len(files[0]) != len(files[1]):
-        raise ValueError("Missing output files or unequal file counts")
+def scan_clock(path, cid):
+    """Index requested years independently of file partitioning."""
+    records = []
+    for file in sorted(glob.glob(os.path.join(path, "output_data", str(cid), OUTPUT_FILES))):
+        with nc.Dataset(file) as ds:
+            v = ds.groups["metadata"].variables["date"]
+            cal = getattr(v, "calendar", "standard")
+            if cal not in ("standard", "gregorian", "proleptic_gregorian"):
+                raise ValueError(f"Unsupported calendar: {cal}")
+            raw = np.ma.asarray(v[:], dtype=float)
+            if np.ma.getmaskarray(raw).any() or not np.isfinite(raw.filled(np.nan)).all():
+                raise ValueError(f"Missing timestamps: {file}")
+            dates = nc.num2date(raw, v.units, calendar=cal)
+            idx = np.array([i for i, d in enumerate(dates) if START_YEAR <= d.year <= END_YEAR], dtype=int)
+            if not idx.size:
+                continue
+            times = np.array([int((datetime(dates[i].year, dates[i].month, dates[i].day,
+                                dates[i].hour, dates[i].minute, dates[i].second)
+                                - datetime(1970, 1, 1)).total_seconds()) for i in idx], dtype=np.int64)
+            if np.any(np.diff(times) <= 0):
+                raise ValueError(f"Duplicate/non-increasing timestamps: {file}")
+            records.append((file, idx, times))
+    records.sort(key=lambda r: r[2][0])
+    if not records:
+        raise ValueError(f"No selected-year timestamps: CID {cid}, {path}")
+    times = np.concatenate([r[2] for r in records])
+    if np.any(np.diff(times) <= 0):
+        raise ValueError(f"Overlapping output files: CID {cid}, {path}")
+    return records, times
+
+
+def shared_period(cids):
+    lower, upper = None, None
+    for n, cid in enumerate(cids, 1):
+        for path in (path_3d, path_pp):
+            _, times = scan_clock(path, cid)
+            lower = int(times[0]) if lower is None else max(lower, int(times[0]))
+            upper = int(times[-1]) if upper is None else min(upper, int(times[-1]))
+        if n % 100 == 0 or n == len(cids):
+            print(f"Clock scan: {n}/{len(cids)} CIDs", flush=True)
+    if lower > upper or (upper - lower) % STEP_SECONDS:
+        raise ValueError("No common period aligned with HB_STEP_HOURS")
+    return lower, upper
+
+
+def paired_means(cid, pairs, lower, upper):
+    """Require a complete shared clock; retain existing per-variable value masks."""
+    expected = np.arange(lower, upper + 1, STEP_SECONDS, dtype=np.int64)
+    indexed = []
+    for path in (path_3d, path_pp):
+        records, times = scan_clock(path, cid)
+        if not np.array_equal(times[(times >= lower) & (times <= upper)], expected):
+            raise ValueError(f"Missing/shifted timestamps inside common period: CID {cid}, {path}")
+        indexed.append([(f, idx[(t >= lower) & (t <= upper)], t[(t >= lower) & (t <= upper)])
+                        for f, idx, t in records if t[-1] >= lower and t[0] <= upper])
     sums = np.zeros((len(mean_keys), len(pairs)))
     counts = np.zeros_like(sums, dtype=np.int64)
-    previous = None
-    time_count = 0
-    for f3, fp in zip(*files):
-        with nc.Dataset(f3) as d3, nc.Dataset(fp) as dp:
-            times = clock(d3)
-            if times != clock(dp) or not times:
-                raise ValueError(f"Timestamp mismatch/empty clock: {f3}, {fp}")
-            if any(x >= y for x, y in zip(times, times[1:])) or (previous is not None and times[0] <= previous):
-                raise ValueError("Duplicate or non-increasing timestamps across output files")
-            previous = times[-1]
-            groups = [d3.groups["data"], dp.groups["data"]]
-            for run, group, ids in zip(("3d", "pp"), groups, pairs.T):
-                for key in vars_needed:
-                    v = group.variables[DOWN_VARS[run].get(key, key)]
-                    if v.ndim != 2 or v.shape[0] != len(times) or np.max(ids) >= v.shape[1]:
-                        raise ValueError(f"Invalid time/HRU dimensions: {v.name} {v.shape}")
-            for start in range(0, len(times), CHUNK):
-                end = min(start + CHUNK, len(times))
-                data = []
-                for run, group, ids in zip(("3d", "pp"), groups, pairs.T):
-                    values = {key: clean(group.variables[DOWN_VARS[run].get(key, key)], start, end, key in ("salb", "fsno"))[:, ids] for key in vars_needed}
-                    values["rnet"] = values["swnet"] - values["lwnet"]
-                    data.append(values)
-                for k, key in enumerate(mean_keys):
-                    diff = data[0][key] - data[1][key]
-                    valid = np.isfinite(diff)
-                    sums[k] += np.sum(np.where(valid, diff, 0), axis=0)
-                    counts[k] += valid.sum(axis=0)
-            time_count += len(times)
+    with ExitStack() as stack:
+        opened = [{f: stack.enter_context(nc.Dataset(f)) for f, _, _ in records} for records in indexed]
+        for start in range(0, len(expected), CHUNK):
+            target = expected[start:start + CHUNK]
+            data = []
+            for run, records, datasets, ids in zip(("3d", "pp"), indexed, opened, pairs.T):
+                values = {key: np.full((len(target), len(ids)), np.nan) for key in vars_needed}
+                for file, idx, times in records:
+                    hit = (times >= target[0]) & (times <= target[-1])
+                    if not hit.any():
+                        continue
+                    chosen, matched = idx[hit], times[hit]
+                    lo, hi = int(chosen[0]), int(chosen[-1]) + 1
+                    dest = np.searchsorted(target, matched)
+                    group = datasets[file].groups["data"]
+                    ntime = len(datasets[file].groups["metadata"].variables["date"])
+                    for key in vars_needed:
+                        v = group.variables[DOWN_VARS[run].get(key, key)]
+                        if v.ndim != 2 or v.shape[0] != ntime or np.max(ids) >= v.shape[1]:
+                            raise ValueError(f"Invalid time/HRU dimensions: {file}, {v.name}")
+                        values[key][dest] = clean(v, lo, hi, key in ("salb", "fsno"))[chosen - lo][:, ids]
+                values["rnet"] = values["swnet"] - values["lwnet"]
+                data.append(values)
+            for k, key in enumerate(mean_keys):
+                diff = data[0][key] - data[1][key]
+                valid = np.isfinite(diff)
+                sums[k] += np.where(valid, diff, 0).sum(axis=0)
+                counts[k] += valid.sum(axis=0)
     result = np.full_like(sums, np.nan)
     np.divide(sums, counts, out=result, where=counts > 0)
-    return result, counts, time_count
+    return result, counts, len(expected)
 
 
-def process_cid(cid):
+def process_cid(task):
+    cid, lower, upper = task
     try:
         root = os.path.join(path_3d, str(cid))
         slope, signature = read_grid(os.path.join(root, "slope_latlon.tif"))
@@ -177,7 +234,7 @@ def process_cid(cid):
         if not np.any(common):
             raise ValueError("No common CID pixels")
         pairs, inverse = np.unique(np.column_stack((h3[common], hp[common])), axis=0, return_inverse=True)
-        means, paired_counts, nt = paired_means(cid, pairs)
+        means, paired_counts, nt = paired_means(cid, pairs, lower, upper)
         aspects = {}
         with nc.Dataset(os.path.join(root, "input_file.nc")) as ds:
             par = ds.groups["parameters"]
@@ -278,7 +335,7 @@ def plot_polar(polar_means, slope_edges, rmax, rtick_step, outfile):
     cbar2 = fig.colorbar(pcm_alb, cax=cax2, ticks=alb_ticks, extend=extension)
     cbar2.set_label("Albedo", fontsize=11)
     cbar2.ax.tick_params(labelsize=9)
-    plt.savefig(outfile, dpi=300, bbox_inches="tight", facecolor="white")
+    plt.savefig(outfile, dpi=400, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     print("Saved:", outfile, flush=True)
 
@@ -330,8 +387,10 @@ def plot_states(polar_means, slope_edges, rmax, rtick_step, outfile):
 
 
 def main():
+    global YEAR_LABEL
     if CHUNK < 1 or WORKERS < 1:
         raise ValueError("Chunk size and workers must be positive")
+    print(f"Selected years (inclusive): {START_YEAR}–{END_YEAR}", flush=True)
     c3, cp = set(list_cids(path_3d)), set(list_cids(path_pp))
     missing = {"missing_pp": sorted(c3-cp), "missing_3d": sorted(cp-c3)}
     if any(missing.values()) and not ALLOW_PARTIAL:
@@ -339,11 +398,17 @@ def main():
     cids = sorted(c3 & cp)
     if not cids:
         raise ValueError("No common CIDs")
+    lower, upper = shared_period(cids)
+    first = datetime(1970, 1, 1) + timedelta(seconds=lower)
+    last = datetime(1970, 1, 1) + timedelta(seconds=upper)
+    YEAR_LABEL = f"{first:%Y%m%dT%H%M%S}_to_{last:%Y%m%dT%H%M%S}"
+    print(f"Actual common period: {first} to {last}; step={STEP_HOURS} hours; "
+          f"samples per CID={(upper-lower)//STEP_SECONDS+1}", flush=True)
     totals = {source: [np.zeros((len(mean_keys),n_r_full,n_t)), np.zeros((len(mean_keys),n_r_full,n_t), dtype=np.int64)] for source in SOURCES}
     report = dict(paths={"3d": path_3d, "pp": path_pp}, missing=missing, failed={}, coverage={}, weighting="equal raster pixels; pixel slope; selected aspect", sources=SOURCES)
     print(f"3D: {path_3d}\nPP: {path_pp}\nCIDs: {len(cids)}, workers: {WORKERS}, sources: {SOURCES}", flush=True)
     with ProcessPoolExecutor(max_workers=WORKERS) as ex:
-        for n, (cid, output, err) in enumerate(ex.map(process_cid, cids, chunksize=1), 1):
+        for n, (cid, output, err) in enumerate(ex.map(process_cid, ((cid, lower, upper) for cid in cids), chunksize=1), 1):
             if err:
                 report["failed"][str(cid)] = err
                 print(f"CID {cid} failed: {err}", flush=True)
@@ -372,8 +437,8 @@ def main():
         reduced = {key: v[:len(slope_edges_masked)-1] for key,v in full.items()}
         suffix = "_PARTIAL" if report["failed"] or any(missing.values()) else ""
         for data, edges, limit, step, name in ((reduced,slope_edges_masked,45,5,"slope0_45"),(full,slope_edges_full,65,10,"slope0_65")):
-            plot_polar(data, edges, limit, step, os.path.join(outputdir, f"polar_multiyear_{name}_{source}_3D_minus_PP{suffix}.png"))
-            plot_states(data, edges, limit, step, os.path.join(outputdir, f"polar_multiyear_temp_flux_snow_{name}_{source}_3D_minus_PP{suffix}.png"))
+            plot_polar(data, edges, limit, step, os.path.join(outputdir, f"polar_multiyear_{YEAR_LABEL}_{name}_{source}_3D_minus_PP{suffix}.png"))
+            plot_states(data, edges, limit, step, os.path.join(outputdir, f"polar_multiyear_temp_flux_snow_{YEAR_LABEL}_{name}_{source}_3D_minus_PP{suffix}.png"))
     print(f"CIDs used: {len(report['coverage'])}; failed: {len(report['failed'])}", flush=True)
 SOURCES = ["hru_model", "hru_xy"] if ASPECT_SOURCE == "both" else [ASPECT_SOURCE]
 if any(source not in ("hru_model", "hru_xy", "pixel") for source in SOURCES):

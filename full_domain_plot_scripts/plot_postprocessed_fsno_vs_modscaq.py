@@ -9,6 +9,7 @@ Example
 -------
 python plot_postprocessed_fsno_vs_modscaq.py \
   --edir /path/to/3d_experiment \
+  --edir-pp /path/to/pp_experiment \
   --modscag-dir /path/to/modscag_domain_extract_old \
   --start-year 2014 --end-year 2022 \
   --snow-threshold 0.05 \
@@ -17,6 +18,7 @@ python plot_postprocessed_fsno_vs_modscaq.py \
 
 import argparse
 import calendar
+import csv
 import glob
 import os
 import re
@@ -30,6 +32,7 @@ import netCDF4 as nc
 import numpy as np
 from rasterio.transform import from_bounds
 from rasterio.warp import Resampling, reproject
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 
 # Match the SMC--SMAP plotting font settings.
@@ -56,6 +59,7 @@ SEASONS = {
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edir", required=True, help="HB-NMP 3d experiment")
+    parser.add_argument("--edir-pp", required=True, help="HB-NMP PP experiment on the same postprocessed grid")
     parser.add_argument("--modscag-dir", required=True)
     parser.add_argument("--start-year", type=int, default=2014)
     parser.add_argument("--end-year", type=int, default=2022)
@@ -203,93 +207,67 @@ def read_modscag_month(filename, variable, model_lon, model_lat):
 
 
 def process_month(task):
-    """Read one matching model/MODSCAG month inside a worker process."""
-    (
-        year, month, modscag_file, model_folder, model_variable,
-        modscag_variable, model_lon, model_lat, lon_order, lat_order,
-    ) = task
-    model_month = read_model_month(
-        model_folder, year, month, model_variable, lon_order, lat_order
-    )
-    if model_month is None:
-        return year, month, None, None
-    satellite_month = read_modscag_month(
-        modscag_file, modscag_variable, model_lon, model_lat
-    )
-    return year, month, model_month, satellite_month
+    year, month, filename, folder, pp_folder, variable, obs_variable, lon, lat, lo, la, plo, pla = task
+    # Require matching daily files; retain original monthly averaging method.
+    pattern = f"{year}{month:02d}??.nc"
+    d3 = {os.path.basename(p) for p in glob.glob(os.path.join(folder, pattern))}
+    dp = {os.path.basename(p) for p in glob.glob(os.path.join(pp_folder, pattern))}
+    if d3 != dp:
+        raise ValueError(f"Different daily files in 3D and PP: {year}-{month:02d}")
+    if not d3:
+        return year, month, None, None, None
+    m = read_model_month(folder, year, month, variable, lo, la)
+    p = read_model_month(pp_folder, year, month, variable, plo, pla)
+    o = read_modscag_month(filename, obs_variable, lon, lat)
+    return year, month, m, p, o
 
 
 def read_seasonal_means(args):
     records = modscag_records(args)
-    lon, lat, folder, lon_order, lat_order = find_model_grid(args, records)
+    lon, lat, folder, lo, la = find_model_grid(args, records)
+    import copy
+    pp_args = copy.copy(args)
+    pp_args.edir = args.edir_pp
+    plon, plat, pp_folder, plo, pla = find_model_grid(pp_args, records)
+    if not (np.array_equal(lon, plon) and np.array_equal(lat, plat)):
+        raise ValueError("3D and PP postprocessed grids differ")
     shape = (lat.size, lon.size)
-    model_sum = {season: np.zeros(shape) for season in SEASONS}
-    model_weight = {season: np.zeros(shape) for season in SEASONS}
-    satellite_sum = {season: np.zeros(shape) for season in SEASONS}
-    satellite_weight = {season: np.zeros(shape) for season in SEASONS}
+    sums = {s: [np.zeros(shape) for _ in range(3)] for s in SEASONS}
+    weights = {s: np.zeros(shape) for s in SEASONS}
+    tasks = [(y, m, f, folder, pp_folder, args.model_variable,
+              args.modscag_variable, lon, lat, lo, la, plo, pla) for y,m,f in records]
     used = 0
-
-    tasks = [
-        (
-            year, month, filename, folder, args.model_variable,
-            args.modscag_variable, lon, lat, lon_order, lat_order,
-        )
-        for year, month, filename in records
-    ]
-
-    def accumulate_months(results):
+    def accumulate(results):
         nonlocal used
-        for number, result in enumerate(results, 1):
-            year, month, model_month, satellite_month = result
-            if model_month is None:
-                print(f"Skipping {year}-{month:02d}: no model files", flush=True)
+        for y,m,x,p,o in results:
+            if x is None:
                 continue
-            season = next(name for name, months in SEASONS.items() if month in months)
-            days = calendar.monthrange(year, month)[1]
-            # Use the same valid months for both datasets at each grid cell.
-            paired_valid = (
-            np.isfinite(model_month)
-            & np.isfinite(satellite_month)
-            )
-
-            model_sum[season] += np.where(
-            paired_valid, model_month * days, 0.0
-            )
-            satellite_sum[season] += np.where(
-            paired_valid, satellite_month * days, 0.0
-            )
-
-            model_weight[season] += np.where(paired_valid, days, 0.0)
-            satellite_weight[season] += np.where(paired_valid, days, 0.0)
-            #satellite_weight[season] += np.where(satellite_valid, days, 0.0)
+            season = next(s for s, months in SEASONS.items() if m in months)
+            days = calendar.monthrange(y,m)[1]
+            valid = np.isfinite(x) & np.isfinite(p) & np.isfinite(o)
+            for total, values in zip(sums[season], (x,p,o)):
+                total += np.where(valid, values * days, 0.)
+            weights[season] += np.where(valid, days, 0.)
             used += 1
-            print(
-                f"Processed {number}/{len(records)}: {year}-{month:02d}",
-                flush=True,
-            )
-
-    print(
-        f"Monthly readers: {args.workers}; matching months: {len(tasks)}",
-        flush=True,
-    )
+            print(f"Processed {used}/{len(tasks)}: {y}-{m:02d}", flush=True)
     if args.workers == 1:
-        accumulate_months(map(process_month, tasks))
+        accumulate(map(process_month, tasks))
     else:
         with ProcessPoolExecutor(max_workers=args.workers) as executor:
-            accumulate_months(executor.map(process_month, tasks, chunksize=1))
-
-    if used == 0:
-        raise RuntimeError("No matching months were processed")
-    model, satellite = {}, {}
+            accumulate(executor.map(process_month, tasks, chunksize=1))
+    if not used:
+        raise RuntimeError("No matching months processed")
+    model, pp, satellite = {}, {}, {}
     for season in SEASONS:
-        model[season] = np.full(shape, np.nan)
-        satellite[season] = np.full(shape, np.nan)
-        np.divide(model_sum[season], model_weight[season], out=model[season],
-                  where=model_weight[season] > 0)
-        np.divide(satellite_sum[season], satellite_weight[season], out=satellite[season],
-                  where=satellite_weight[season] > 0)
-    print(f"Matched months processed: {used}", flush=True)
-    return lon, lat, model, satellite
+        for target, total in zip((model, pp, satellite), sums[season]):
+            target[season] = np.divide(total, weights[season], out=np.full(shape,np.nan), where=weights[season]>0)
+        # Preserve the original 3D-or-observation threshold for both models.
+        valid = np.isfinite(model[season]) & np.isfinite(pp[season]) & np.isfinite(satellite[season])
+        if args.snow_threshold > 0:
+            valid &= (model[season] >= args.snow_threshold) | (satellite[season] >= args.snow_threshold)
+        for target in (model, pp, satellite):
+            target[season][~valid] = np.nan
+    return lon, lat, model, pp, satellite
 
 
 def comparison(model, satellite, threshold):
@@ -310,10 +288,10 @@ def comparison(model, satellite, threshold):
     return valid, difference, md, mad, rmse, correlation
 
 
-def plot_maps(args, lon, lat, model, satellite, output):
+def plot_maps(args, lon, lat, model, pp, satellite, output):
     fsno_norm = colors.Normalize(0.0, 1.0)
     differences = [comparison(model[season], satellite[season],
-                              args.snow_threshold)[1] for season in SEASONS]
+                              0.0)[1] for season in SEASONS]
     retained = [values for values in differences if values.size]
     if not retained:
         raise RuntimeError("No paired pixels pass the snow threshold")
@@ -326,18 +304,19 @@ def plot_maps(args, lon, lat, model, satellite, output):
     difference_norm = colors.TwoSlopeNorm(
         vmin=-limit, vcenter=0.0, vmax=limit
     )
-    figure, axes = plt.subplots(4, 3, figsize=(15, 19), sharex=True, sharey=True)
+    #figure, axes = plt.subplots(4, 4, figsize=(20, 19), gridspec_kw={"width_ratios": [1, 1, 1, 1]})
+    figure, axes = plt.subplots(4, 4, figsize=(20, 19), gridspec_kw={"width_ratios": [1.2, 1.2, 1.2, 1.0]})
     for row, season in enumerate(SEASONS):
         valid, _, _, _, _, _ = comparison(
-            model[season], satellite[season], args.snow_threshold
+            model[season], satellite[season], 0.0
         )
         model_map = np.where(valid, model[season], np.nan)
         satellite_map = np.where(valid, satellite[season], np.nan)
         difference_map = np.where(valid, model[season] - satellite[season], np.nan)
         panels = (
-            (model_map, "HB-NMP 3d fsno", "Blues", fsno_norm, "FSNO [fraction]"),
-            (satellite_map, "MODSCAG fsno", "Blues", fsno_norm, "fsno [fraction]"),
-            (difference_map, "3d - MODSCAG", "RdBu_r", difference_norm, "Difference [fraction]"),
+            (model_map, "HB-NMP 3D FSNO", "Blues", fsno_norm, "FSNO [fraction]"),
+            (satellite_map, "MODSCAG FSNO", "Blues", fsno_norm, "FSNO [fraction]"),
+            (difference_map, "3D - MODSCAG", "RdBu_r", difference_norm, r"$\Delta$FSNO [fraction]"),
         )
         for column, (values, title, cmap, norm, label) in enumerate(panels):
             axis = axes[row, column]
@@ -345,40 +324,88 @@ def plot_maps(args, lon, lat, model, satellite, output):
             axis.set_title(f"{season}: {title}")
             axis.set_xlabel("Longitude [°]")
             axis.set_ylabel("Latitude [°]")
-            figure.colorbar(image, ax=axis, label=label, shrink=0.86)
-    figure.tight_layout()
+            axis.set_xticks(np.arange(-114, -103, 2))
+            axis.set_yticks(np.arange(34, 45, 2))
+            axis.set_aspect("equal")
+            #figure.colorbar(image, ax=axis, label=label, shrink=1.0)
+            divider = make_axes_locatable(axis)
+            cax = divider.append_axes("right", size="5%", pad=0.08)
+            #figure.colorbar(image, cax=cax, label=label, extend=extend if column == 2 else 'max')
+            #figure.colorbar(image, cax=cax, label=label)
+            cbar = figure.colorbar(image, cax=cax)
+            cbar.set_label(label, labelpad=1)
+        draw_histogram(axes[row, 3], args, season, model, pp, satellite)
+    #figure.tight_layout()
+    figure.tight_layout(w_pad=0.70)
     figure.savefig(output, dpi=args.dpi, bbox_inches="tight", facecolor="white")
     plt.close(figure)
     print(f"Saved: {output}", flush=True)
 
 
-def plot_histograms(args, model, satellite, output):
+def percentage_difference(model, obs):
+    valid = np.isfinite(model) & np.isfinite(obs)
+    reference = obs[valid]
+    denominator = np.sum(reference)
+    scale = np.sum(np.abs(reference))
+    if scale > 0 and abs(denominator) > 1e-6 * scale:
+        return float(100.0 * np.sum(model[valid] - reference) / denominator)
+    return np.nan
+
+
+def draw_histogram(axis, args, season, model, pp, satellite):
+    _, difference, md, mad, rmse, correlation = comparison(model[season], satellite[season], 0.)
+    _, pp_difference, *_ = comparison(pp[season], satellite[season], 0.)
+    if not difference.size:
+        axis.set_title(f"{season}: no paired pixels")
+        axis.axis("off")
+        return
+    # Same 50-bin density histogram style; extend the original range only
+    # if PP errors extend beyond it, so neither distribution is truncated.
+    bins = np.histogram_bin_edges(np.concatenate((difference, pp_difference)), bins=args.bins)
+    axis.hist(difference, bins=bins, density=True, color="C0", label="3D − MODSCAG")
+    density, _ = np.histogram(pp_difference, bins=bins, density=True)
+    centers = (bins[:-1] + bins[1:]) / 2
+    axis.plot(centers, density, color="gray", linewidth=2, label="PP − MODSCAG")
+    axis.axvline(md, color="darkred", linestyle="dashed", linewidth=4)
+    #pct = percentage_difference(model[season], satellite[season])
+    #pct_text = f"{pct:+.2f}%" if np.isfinite(pct) else "NA"
+    r_text = f"{correlation:.3f}" if np.isfinite(correlation) else "NA"
+    axis.text(0.98, 0.98,
+              f"MD = {md:.3f}\nMAD = {mad:.3f}\nRMSE = {rmse:.3f}\n"
+              f"r = {r_text}\nn = {difference.size:,}",
+              #f"r = {r_text}\nn = {difference.size:,}\nΔ% = {pct_text}",
+              transform=axis.transAxes, ha="right", va="top", fontsize=10,
+              bbox={"boxstyle":"round", "facecolor":"lightgray", "edgecolor":"black", "alpha":0.6})
+    axis.set_title(season, fontweight="bold")
+    #axis.set_xlabel("HB-NMP − MODSCAG snow fraction [fraction]")
+    axis.set_xlabel(r"$\Delta$FSNO [fraction]")
+    axis.set_ylabel("Probability density", labelpad=1)
+    axis.legend(loc="upper left", fontsize=9, frameon=False)
+
+
+def plot_histograms(args, model, pp, satellite, output):
     figure, axes = plt.subplots(2, 2, figsize=(11, 9))
     for axis, season in zip(axes.ravel(), SEASONS):
-        _, difference, md, mad, rmse, correlation = comparison(
-            model[season], satellite[season], args.snow_threshold
-        )
-        if difference.size == 0:
-            axis.set_title(f"{season}: no paired pixels", fontweight="bold")
-            axis.axis("off")
-            continue
-        axis.hist(difference, bins=args.bins, density=True)
-        axis.axvline(md, color="darkred", linestyle="dashed", linewidth=4)
-        r_text = f"{correlation:.3f}" if np.isfinite(correlation) else "NA"
-        axis.text(
-            0.98, 0.98,
-            f"MD = {md:.3f}\nMAD = {mad:.3f}\nRMSE = {rmse:.3f}\n"
-            f"r = {r_text}\nn = {difference.size:,}",
-            transform=axis.transAxes, ha="right", va="top", fontsize=10,
-            bbox={"boxstyle": "round", "facecolor": "lightgray",
-                  "edgecolor": "black", "alpha": 0.6},
-        )
-        axis.set_title(season, fontweight="bold")
-        axis.set_xlabel("HB-NMP 3D − MODSCAG fsno")
-        axis.set_ylabel("Probability density")
-    figure.tight_layout()
+        draw_histogram(axis, args, season, model, pp, satellite)
+    #figure.tight_layout()
+    figure.tight_layout(w_pad=0.5)
+
     figure.savefig(output, dpi=args.dpi, bbox_inches="tight", facecolor="white")
     plt.close(figure)
+    print(f"Saved: {output}", flush=True)
+
+
+def write_metrics(model, pp, satellite, output):
+    with open(output, "w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["season", "model", "mean_model", "mean_obs", "MD", "MAD", "RMSE", "r", "n", "delta_pct"])
+        for season in SEASONS:
+            for label, target in (("3D", model), ("PP", pp)):
+                x, o = target[season], satellite[season]
+                valid, d, md, mad, rmse, r = comparison(x, o, 0.)
+                writer.writerow([season, label, np.mean(x[valid]) if d.size else np.nan,
+                                 np.mean(o[valid]) if d.size else np.nan, md, mad, rmse, r,
+                                 d.size, percentage_difference(x,o)])
     print(f"Saved: {output}", flush=True)
 
 
@@ -396,12 +423,12 @@ def main():
     args.modscag_dir = os.path.abspath(args.modscag_dir)
     outdir = args.outdir or os.path.join(args.edir, "validation_plots", "3d_vs_MODSCAG")
     os.makedirs(outdir, exist_ok=True)
-    lon, lat, model, satellite = read_seasonal_means(args)
-    stem = f"3d_fsno_vs_MODSCAG_{args.start_year}_{args.end_year}"
-    plot_maps(args, lon, lat, model, satellite,
-              os.path.join(outdir, f"seasonal_maps_{stem}.png"))
-    plot_histograms(args, model, satellite,
-                    os.path.join(outdir, f"seasonal_histograms_{stem}.png"))
+    lon, lat, model, pp, satellite = read_seasonal_means(args)
+    stem = f"3d_FSNO_vs_MODSCAG_{args.start_year}_{args.end_year}"
+    plot_maps(args, lon, lat, model, pp, satellite, os.path.join(outdir, f"seasonal_combined_{stem}.png"))
+    #plot_histograms(args, model, pp, satellite, os.path.join(outdir, f"seasonal_histograms_{stem}.png"))
+
+    write_metrics(model, pp, satellite, os.path.join(outdir, f"seasonal_metrics_{stem}.csv"))
 
 
 if __name__ == "__main__":

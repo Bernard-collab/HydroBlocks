@@ -1,6 +1,6 @@
 {
   "rdir": "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado_test025",
-  "experiment": "MSWX_3h_Snow_Project3_pp_upper_colorado_test025_forcing_midpoint",
+  "experiment": "MSWX_3h_Snow_Project3_pp_upper_colorado_test025_test_downscaled_forcing_elevation_area_correction_midpoint_final",
   "startdate": {
     "year": 2014,
     "month": 1,
@@ -19,8 +19,8 @@
   "soil_vertical_properties": true,
   "hmc_parameters": {
     "number_of_characteristic_subbasins": 5,
-    "average_height_difference_between_bands": 50,
-    "number_of_intraband_clusters": 2,
+    "average_height_difference_between_bands": 100,
+    "number_of_intraband_clusters": 5,
     "subbasin_clustering_covariates": [
       "dem",
       "lats",
@@ -53,6 +53,7 @@
     "iopt_inf": 2,
     "iopt_rad": 1,
     "iopt_3drad": 1,
+    "iopt_swelev": 1,
     "iopt_solar_midpoint": 1,
     "iopt_alb": 2,
     "iopt_snf": 3,
@@ -135,6 +136,9 @@
       "t2mb",
       "swdn",
       "swdn_3d",
+      "swdn_3d_dir",
+      "swdn_3d_dif",
+      "swdn_3d_refl",
       "swnet",
       "lwdn",
       "lwnet",
@@ -143,6 +147,7 @@
       "smc",
       "trad",
       "salb",
+      "albold",
       "sh",
       "lh",
       "tv"

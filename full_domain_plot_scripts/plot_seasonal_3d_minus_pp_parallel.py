@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
-"""Plot paired HB-NMP variables' seasonal 3D-minus-PP differences.
-
-The script reads matching daily postprocessed NetCDF files from
-<experiment>/postprocess/output_dir, calculates paired seasonal means, and
-creates:
-
-1. A 2-by-4 map figure for each variable pair (two variables by four seasons).
-2. A matching 2-by-4 histogram figure for each variable pair.
-3. One CSV table containing MD, MAD, RMSE, Pearson r, and valid-pixel count.
-
-For 3D radiation, swdn_3d is compared with PP swdn_3d and lwdn_3d is
-compared with PP lwdn. Other variables use the same name in both simulations.
-
-Example:
-  python plot_seasonal_3d_minus_pp_paired.py \
-    --edir-3d "/path/to/3D_EXPERIMENT" \
-    --edir-pp "/path/to/PP_EXPERIMENT" \
-    --start-year 2014 --end-year 2024 \
-    --outdir "/path/to/validation_plots" --dpi 400
+"""Seasonal independently averaged raw-HRU differences reconstructed on domain-wide HRU/CID VRT rasters.
+All CIDs are processed by default; use --cids to select a subset. No spatial interpolation.
+Histograms and CSV describe reconstructed pixels, not independent HRUs.
 """
 
 import argparse
@@ -46,6 +30,7 @@ plt.rcParams.update({
 })
 import netCDF4 as nc
 import numpy as np
+import rasterio
 
 
 SEASONS = {'Winter': (12, 1, 2), 'Spring': (3, 4, 5), 'Summer': (6, 7, 8), 'Fall': (9, 10, 11)}
@@ -54,23 +39,26 @@ DEFAULT_EDIR_3D = (
     "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/"
     "experiments/simulations/"
     "MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_"
-    "full_domain_downscaled_test"
+    "full_domain_downscaled_forcing_elevation_area_correction_midpoint_final"
 )
 
 DEFAULT_EDIR_PP = (
     "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/"
     "experiments/simulations/"
     "MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_"
-    "full_domain_downscaled_test"
+    "full_domain_downscaled_forcing_elevation_area_correction_midpoint_final"
 )
 
-DEFAULT_OUTDIR = '/scratch/alpine/battobrah@xsede.org/HB-NMP_Enrico_dev/validation_plots/3D_minus_PP'
+DEFAULT_OUTDIR = '/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/90m_3D_minus_PP'
+
+RUNOFF_TO_MM_DAY = 86400.0/10800.0   # stored runoff is mm per 3-h step (dt = 10800 s)
 
 VARIABLES = (
-    {'name': 'swdn_3d', 'three_d': ('swdn_3d',), 'pp': ('swdn_3d',), 'unit': 'W m$^{-2}$'},
+    {'name': 'swdn_3d', 'three_d': ('swdn_3d',), 'pp': ('swdn_3d', 'swdn'), 'unit': 'W m$^{-2}$'},
     {'name': 'swnet', 'three_d': ('swnet',), 'pp': ('swnet',), 'unit': 'W m$^{-2}$'},
     {'name': 'lwdn_3d', 'three_d': ('lwdn_3d',), 'pp': ('lwdn',), 'unit': 'W m$^{-2}$'},
     {'name': 'lwnet', 'three_d': ('lwnet',), 'pp': ('lwnet',), 'unit': 'W m$^{-2}$'},
+    {'name': 'rnet', 'three_d': ('swnet', 'lwnet'), 'pp': ('swnet', 'lwnet'), 'unit': 'W m$^{-2}$'},
     {'name': 'totsmc', 'three_d': ('totsmc',), 'pp': ('totsmc',), 'unit': 'm$^3$ m$^{-3}$'},
     {'name': 'smc', 'three_d': ('smc',), 'pp': ('smc',), 'unit': 'm$^3$ m$^{-3}$'},
     {'name': 'swe', 'three_d': ('swe',), 'pp': ('swe',), 'unit': 'mm'},
@@ -85,31 +73,33 @@ VARIABLES = (
     {'name': 'sh', 'three_d': ('sh',), 'pp': ('sh',), 'unit': 'W m$^{-2}$'},
     {'name': 'lh', 'three_d': ('lh',), 'pp': ('lh',), 'unit': 'W m$^{-2}$'},
     {'name': 'salb', 'three_d': ('salb',), 'pp': ('salb',), 'unit': 'unitless'},
-    {'name': 'qsurface', 'three_d': ('qsurface',), 'pp': ('qsurface',), 'unit': 'mm s$^{-1}$'},
-    {'name': 'runoff', 'three_d': ('runoff',), 'pp': ('runoff',), 'unit': 'mm s$^{-1}$'},
+    {'name': 'qsurface', 'three_d': ('qsurface',), 'pp': ('qsurface',), 'unit': 'mm day$^{-1}$'},
+    {'name': 'runoff', 'three_d': ('runoff',), 'pp': ('runoff',), 'unit': 'mm day$^{-1}$'},
 )
 
 PAIRS = (
     ("shortwave", "swdn_3d", "swnet"),
     ("longwave", "lwdn_3d", "lwnet"),
-    ("soil_moisture", "smc", "totsmc"),
-    ("snow_amount", "swe", "snowh"),
+    ("soil_moisture", "smc", "qsurface"),
+    # ("snow_amount", "swe", "snowh"),
+    ("snow_amount", "swe", "fsno"),
     ("snow_state", "fsno", "qsnow"),
     ("near_surface_temperature", "t2mb", "t2mv"),
     ("surface_temperature", "trad", "tv"),
     ("turbulent_fluxes", "sh", "lh"),
     ("surface_water", "qsurface", "runoff"),
-    ("snow_temperature_albedo", "snow_t", "salb"),
+    ("snow_temperature_albedo", "lwnet", "salb"),
+    ("net_radiation", "rnet", None),
 )
 
 # Fixed symmetric linear color limits for variables shown as done by Hao et al. (2025)
 # These limits affect map colors only; values outside them saturate at the
 # endpoint color and remain available to the histogram and statistics.
 FIXED_MAP_LIMITS = {
-    "swdn_3d": 30.0,
-    "swnet": 30.0,
+    "swdn_3d": 50.0,
+    "swnet": 40.0,
     "lwdn_3d": 30.0,
-    "lwnet": 30.0,
+    "lwnet": 10.0,
     "t2mb": 0.15,
     "t2mv": 1.0,
     "trad": 1.0,
@@ -117,22 +107,22 @@ FIXED_MAP_LIMITS = {
     "sh": 30.0,
     "lh": 3.0,
     "fsno": 0.03,
-    "qsnow": 2.0e-7,
+    "qsnow": 1.0e-7,
     "snowh": 0.05,
     "smc": 0.03,
     "totsmc": 0.01,
     "swe": 10.0,
-    "salb": 0.10,
-    "qsurface": 0.002,
-    "runoff": 0.005,
+    "salb": 0.03,
+    "qsurface": 0.010,
+    "runoff": 0.025,
 }
 
 # Fixed symmetric histogram limits. Each variable uses the same bin edges in
 # all four seasons, which makes the seasonal distributions directly comparable.
 # These limits affect the displayed histogram only; metrics use all valid data.
 FIXED_HISTOGRAM_LIMITS = {
-    "swdn_3d": 30.0,
-    "swnet": 30.0,
+    "swdn_3d": 100.0,
+    "swnet": 90.0,
     "lwdn_3d": 30.0,
     "lwnet": 30.0,
     "totsmc": 0.01,
@@ -142,11 +132,11 @@ FIXED_HISTOGRAM_LIMITS = {
     "fsno": 0.06,
     "qsnow": 2.0e-7,
     "snow_t": 3.0,
-    "t2mb": 0.2,
+    "t2mb": 1.2,
     "t2mv": 1.0,
-    "trad": 1.0,
+    "trad": 2.0,
    # "tv": 4.0,
-    "sh": 30.0,
+    "sh": 50.0,
     "lh": 3.0,
     "salb": 0.10,
     "qsurface": 0.002,
@@ -171,7 +161,7 @@ def arguments():
         type=int,
         default=int(os.environ.get("SLURM_CPUS_PER_TASK", "1")),
         help=(
-            "Number of parallel daily-file readers. Defaults to "
+            "Number of parallel CID readers. Defaults to "
             "SLURM_CPUS_PER_TASK, or 1 outside Slurm."
         ),
     )
@@ -188,279 +178,177 @@ def arguments():
         default=0,
         help="Layer selected if a postprocessed variable still has a soil axis",
     )
+    parser.add_argument("--cids", type=int, nargs="+", default=None, help="CID numbers; default: all CIDs")
+    parser.add_argument("--hru-base", type=int, choices=(0,1), default=0, help="Raster HRU numbering; notebook uses zero-based IDs")
     return parser.parse_args()
 
 
-def daily_files(edir, start_year, end_year):
-    folder = os.path.join(os.path.abspath(edir), "postprocess", "output_dir")
-    files = {}
-    for year in range(start_year, end_year + 1):
-        for filename in glob.glob(os.path.join(folder, f"{year}????.nc")):
-            key = os.path.basename(filename)[:8]
-            try:
-                datetime.strptime(key, "%Y%m%d")
-            except ValueError:
-                continue
-            files[key] = filename
+def raw_files(edir, cid):
+    files = {os.path.basename(p): p for p in glob.glob(os.path.join(edir, "output_data", str(cid), "*.nc"))}
     if not files:
-        raise FileNotFoundError(f"No postprocessed daily NetCDF files found in {folder}")
+        raise FileNotFoundError(f"No raw files for CID {cid} in {edir}")
     return files
 
-# Find the first matching variable name in a NetCDF file (handles 3D vs PP naming, e.g. swdn_3d vs swdn).
-# Returns (variable, name); raises KeyError listing available variables if none are found.
-def find_variable(dataset, candidates, experiment_name):
-    for candidate in candidates:
-        if candidate in dataset.variables:
-            return dataset.variables[candidate], candidate
-    available = ", ".join(sorted(dataset.variables))
-    raise KeyError(f'None of {candidates} found in {experiment_name}. Available root variables: {available}')
 
-# Return the position of the first matching dimension name (case-insensitive), or None if absent.
-# e.g. axis_index(("time", "hru", "soil"), ("soil",)) -> 2
-def axis_index(dimensions, candidates):
-    lowered = [name.lower() for name in dimensions]
-    for candidate in candidates:
-        if candidate in lowered:
-            return lowered.index(candidate)
-    return None
+def dates(ds):
+    t = ds.groups["metadata"].variables["date"]
+    return nc.num2date(t[:], t.units, calendar=getattr(t, "calendar", "standard"))
 
 
-def read_time_lat_lon(variable, soil_layer):
-    """Read a variable as (time, lat, lon), selecting extra axes if present."""
-    dimensions = list(variable.dimensions)
-    time_axis = axis_index(dimensions, ("time", "t"))
-    lat_axis = axis_index(dimensions, ("lat", "latitude", "y"))
-    lon_axis = axis_index(dimensions, ("lon", "longitude", "x"))
-    if None in (time_axis, lat_axis, lon_axis):
-        raise ValueError(f'Cannot identify time/latitude/longitude axes for {variable.name}: {variable.dimensions}')
-
-    selection = []
-    retained_dimensions = []
-    for axis, name in enumerate(dimensions):
-        if axis in (time_axis, lat_axis, lon_axis):
-            selection.append(slice(None))
-            retained_dimensions.append(name)
-        else:
-            if soil_layer >= variable.shape[axis]:
-                raise IndexError(
-                    f"Requested layer {soil_layer} exceeds axis {name} of "
-                    f"{variable.name}, whose size is {variable.shape[axis]}"
-                )
-            selection.append(soil_layer)
-
-    data = np.ma.asarray(variable[tuple(selection)]).filled(np.nan).astype(float)
-    time_axis = axis_index(retained_dimensions, ("time", "t"))
-    lat_axis = axis_index(retained_dimensions, ("lat", "latitude", "y"))
-    lon_axis = axis_index(retained_dimensions, ("lon", "longitude", "x"))
-    return np.transpose(data, (time_axis, lat_axis, lon_axis))
+def read_var(ds, candidates, layer):
+    group = ds.groups["data"]
+    v = next((group.variables[n] for n in candidates if n in group.variables), None)
+    if v is None:
+        raise KeyError(f"Missing {candidates} in {ds.filepath()}")
+    dims = [d.lower() for d in v.dimensions]
+    if "time" not in dims or "hru" not in dims:
+        raise ValueError(f"Unexpected dimensions: {v.name} {dims}")
+    selection = tuple(slice(None) if d in ("time", "hru") else layer for d in dims)
+    arr = np.ma.asarray(v[selection], dtype=float).filled(np.nan)
+    if dims.index("time") > dims.index("hru"):
+        arr = arr.T
+    arr[arr <= -9000] = np.nan
+    return arr
 
 
-def read_coordinates(dataset):
-    lon_name = next((name for name in ('lon', 'longitude', 'x') if name in dataset.variables), None)
-    lat_name = next((name for name in ('lat', 'latitude', 'y') if name in dataset.variables), None)
-    if lon_name is None or lat_name is None:
-        raise KeyError("Postprocessed files must contain lon and lat coordinates")
-    return (np.asarray(dataset.variables[lon_name][:], dtype=float), np.asarray(dataset.variables[lat_name][:], dtype=float))
+def process_cid(task):
+    args, cid, specs, run = task
+    import hashlib
+    edir = args.edir_3d if run == "three_d" else args.edir_pp
+    acc = {}
+    seen = set()
+    for key, path in sorted(raw_files(edir, cid).items()):
+        with nc.Dataset(path) as ds:
+            times = dates(ds)
+            if len(set(times)) != len(times) or seen.intersection(times):
+                raise ValueError(f"{run} CID {cid}: duplicate timestamps")
+            seen.update(times)
+            years = np.array([t.year for t in times]); months = np.array([t.month for t in times])
+            selected = (years >= args.start_year) & (years <= args.end_year)
+            if not selected.any():
+                continue
+            for spec in specs:
+                name = spec["name"]
+                if name == "rnet":
+                    sw = read_var(ds, ("swnet",), args.soil_layer)
+                    lw = read_var(ds, ("lwnet",), args.soil_layer)
+                    if sw.shape != lw.shape:
+                        raise ValueError(f"{run} CID {cid}: SWNET/LWNET shape mismatch")
+                    x = sw - lw
+                else:
+                    x = read_var(ds, spec[run], args.soil_layer)
+                    x = x*spec.get("scale", 1.0)
+                if x.shape[0] != len(times):
+                    raise ValueError(f"{run} CID {cid}: time dimension mismatch")
+                #valid = np.isfinite(x)
+                valid = np.isfinite(x)
+
+                if name == "swdn_3d":
+                    valid &= (x >= 0.0)
+                if name not in acc:
+                    acc[name] = np.zeros((4, 2, x.shape[1]), dtype=np.float64)
+                if acc[name].shape[-1] != x.shape[1]:
+                    raise ValueError(f"{run} CID {cid}: HRU count changed")
+                for i, season_months in enumerate(SEASONS.values()):
+                    sel = selected & np.isin(months, season_months)
+                    v = valid[sel]
+                    acc[name][i, 0] += np.where(v, x[sel], 0).sum(axis=0)
+                    acc[name][i, 1] += v.sum(axis=0)
+    if not acc:
+        raise ValueError(f"{run} CID {cid}: no selected timestamps")
+    selected_times = sorted(t for t in seen if args.start_year <= t.year <= args.end_year)
+    signature = hashlib.sha256("\n".join(str(t) for t in selected_times).encode()).hexdigest()
+    means = {name: np.divide(arr[:,0], arr[:,1], out=np.full_like(arr[:,0], np.nan), where=arr[:,1]>0) for name, arr in acc.items()}
+    if "fsno" in acc:
+        annual = acc["fsno"].sum(axis=0)
+        means["annual_fsno"] = np.divide(annual[0], annual[1], out=np.full_like(annual[0], np.nan), where=annual[1]>0)
+    return run, cid, means, signature
 
 
-def initialise_accumulators(shape, specifications):
-    return {
-        variable["name"]: {
-            season: {
-                "sum_3d": np.zeros(shape, dtype=np.float64),
-                "sum_pp": np.zeros(shape, dtype=np.float64),
-                "count": np.zeros(shape, dtype=np.int64),
-            }
-            for season in SEASONS
-        }
-        for variable in specifications
-    }
+def read_mapping(args):
+    """Build independent pixel-to-HRU mappings on a strictly aligned grid."""
+    from contextlib import ExitStack
+    mappings = {}
+    with ExitStack() as stack:
+        sources = [stack.enter_context(rasterio.open(os.path.join(edir, "postprocess", name + ".vrt")))
+                   for edir in (args.edir_3d, args.edir_pp) for name in ("hrus", "cids")]
+        ref = sources[0]
+        t = ref.transform
+        if not ref.crs or not ref.crs.is_geographic or t.b or t.d or t.a <= 0 or t.e >= 0:
+            raise ValueError("Expected north-up geographic VRTs")
+        for src in sources[1:]:
+            if (src.shape, src.transform, src.crs) != (ref.shape, t, ref.crs):
+                raise ValueError("VRT grids differ; cannot subtract corresponding pixels")
+        height, width = ref.shape
+        for run, edir, hs, cs in (("three_d", args.edir_3d, *sources[:2]), ("pp", args.edir_pp, *sources[2:])):
+            chunks = {}
+            for row in range(0, height, 256):
+                win = rasterio.windows.Window(0, row, width, min(256, height-row))
+                h, c = [src.read(1, window=win, masked=True) for src in (hs, cs)]
+                valid = ~(np.ma.getmaskarray(h) | np.ma.getmaskarray(c))
+                valid &= np.isfinite(h.data) & np.isfinite(c.data) & (h.data != -9999) & (c.data != -9999)
+                pos = np.flatnonzero(valid)
+                ids, labels = c.data.ravel()[pos], h.data.ravel()[pos]
+                if np.any(ids != np.floor(ids)) or np.any(labels != np.floor(labels)):
+                    raise ValueError("Noninteger CID/HRU labels")
+                order = np.argsort(ids, kind="stable")
+                ids, pos, labels = ids[order], pos[order], labels[order]
+                keys, starts = np.unique(ids, return_index=True)
+                for cid, start, end in zip(keys, starts, list(starts[1:])+[len(ids)]):
+                    if args.cids is None or int(cid) in args.cids:
+                        chunks.setdefault(int(cid), []).append((pos[start:end].astype(np.int64)+row*width, labels[start:end].astype(np.int32)))
+            mapping = {cid: (np.concatenate([p for p,h in parts]), np.concatenate([h for p,h in parts])) for cid,parts in chunks.items()}
+            del chunks
+            available = {int(d) for d in os.listdir(os.path.join(edir,"output_data")) if d.isdigit() and os.path.isdir(os.path.join(edir,"output_data",d))}
+            wanted = set(mapping) if args.cids is None else set(args.cids)
+            if not wanted or not wanted <= (available & set(mapping)) or (args.cids is None and available != wanted):
+                raise ValueError(f"{run}: VRT and requested output CID sets differ")
+            mappings[run] = mapping
+            print(f"{run}: {len(mapping)} CIDs mapped independently", flush=True)
+        lon = t.c + (np.arange(width)+0.5)*t.a
+        lat = t.f + (np.arange(height)+0.5)*t.e
+        print(f"VRT shape: {height} x {width}; pixel size: {t.a}, {t.e}; CRS: {ref.crs}", flush=True)
+    return lon, lat, mappings
 
 
-def process_date_chunk(
-    date_records,
-    specifications,
-    lat_order_3d,
-    lon_order_3d,
-    lat_order_pp,
-    lon_order_pp,
-    soil_layer,
-):
-    """Read one chunk of matched days and return partial seasonal sums."""
-    partial = {specification["name"]: {} for specification in specifications}
-    resolved_names = {}
-
-    for key, file_3d, file_pp in date_records:
-        date = datetime.strptime(key, "%Y%m%d")
-        season = next((name for name, months in SEASONS.items() if date.month in months))
-
-        with nc.Dataset(file_3d) as ds_3d, nc.Dataset(file_pp) as ds_pp:
-            for specification in specifications:
-                name = specification["name"]
-                var_3d, actual_3d = find_variable(ds_3d, specification['three_d'], '3D output')
-                var_pp, actual_pp = find_variable(ds_pp, specification['pp'], 'PP output')
-                resolved_names.setdefault(name, (actual_3d, actual_pp))
-
-                data_3d = read_time_lat_lon(var_3d, soil_layer)
-                data_pp = read_time_lat_lon(var_pp, soil_layer)
-                if data_3d.shape != data_pp.shape:
-                    raise ValueError(f'Shape mismatch for {name} on {key}: 3D={data_3d.shape}, PP={data_pp.shape}')
-
-                data_3d = data_3d[:, lat_order_3d, :][:, :, lon_order_3d]
-                data_pp = data_pp[:, lat_order_pp, :][:, :, lon_order_pp]
-                valid = np.isfinite(data_3d) & np.isfinite(data_pp) & (data_3d > -9000.0) & (data_pp > -9000.0)
-
-                if season not in partial[name]:
-                    shape = data_3d.shape[1:]
-                    partial[name][season] = {
-                        "sum_3d": np.zeros(shape, dtype=np.float64),
-                        "sum_pp": np.zeros(shape, dtype=np.float64),
-                        "count": np.zeros(shape, dtype=np.int64),
-                    }
-                target = partial[name][season]
-                target["sum_3d"] += np.sum(np.where(valid, data_3d, 0.0), axis=0)
-                target["sum_pp"] += np.sum(np.where(valid, data_pp, 0.0), axis=0)
-                target["count"] += np.sum(valid, axis=0)
-
-    return partial, resolved_names, len(date_records)
-
-
-def read_seasonal_means(args, specifications):
-    files_3d = daily_files(args.edir_3d, args.start_year, args.end_year)
-    files_pp = daily_files(args.edir_pp, args.start_year, args.end_year)
-    common_dates = sorted(set(files_3d) & set(files_pp))
-    missing_3d = sorted(set(files_pp) - set(files_3d))
-    missing_pp = sorted(set(files_3d) - set(files_pp))
-    if not common_dates:
-        raise RuntimeError("The 3D and PP experiments have no matching daily files")
-    print(
-        f"Matched days: {len(common_dates)}; "
-        f"missing from 3D: {len(missing_3d)}; missing from PP: {len(missing_pp)}",
-        flush=True,
-    )
-
-    with nc.Dataset(files_3d[common_dates[0]]) as ds_3d, nc.Dataset(files_pp[common_dates[0]]) as ds_pp:
-        lon_3d, lat_3d = read_coordinates(ds_3d)
-        lon_pp, lat_pp = read_coordinates(ds_pp)
-
-    if lon_3d.shape != lon_pp.shape or lat_3d.shape != lat_pp.shape:
-        raise ValueError("3D and PP postprocessed grids have different dimensions")
-    if not np.allclose(np.sort(lon_3d), np.sort(lon_pp)) or not np.allclose(np.sort(lat_3d), np.sort(lat_pp)):
-        raise ValueError("3D and PP postprocessed coordinate values do not match")
-
-    lon_order_3d = np.argsort(lon_3d)
-    lat_order_3d = np.argsort(lat_3d)
-    lon_order_pp = np.argsort(lon_pp)
-    lat_order_pp = np.argsort(lat_pp)
-    lon = lon_3d[lon_order_3d]
-    lat = lat_3d[lat_order_3d]
-    accumulators = initialise_accumulators((lat.size, lon.size), specifications)
-    resolved_names = {}
-
-    workers = max(1, min(args.workers, len(common_dates)))
-    records = [(key, files_3d[key], files_pp[key]) for key in common_dates]
-
-    # Several chunks per worker balance slow files while limiting IPC overhead.
-    chunk_size = max(1, (len(records) + workers * 4 - 1) // (workers * 4))
-    chunks = [records[start:start + chunk_size] for start in range(0, len(records), chunk_size)]
-    print(f'Daily-file readers: {workers}; chunks: {len(chunks)}; approximately {chunk_size} days/chunk', flush=True)
-
-    def merge_partial(partial, names):
-        for name, resolved in names.items():
-            if name not in resolved_names:
-                resolved_names[name] = resolved
-                print(f'{name}: 3D variable={resolved[0]}; PP variable={resolved[1]}', flush=True)
-        for name, seasons in partial.items():
-            for season, source in seasons.items():
-                target = accumulators[name][season]
-                target["sum_3d"] += source["sum_3d"]
-                target["sum_pp"] += source["sum_pp"]
-                target["count"] += source["count"]
-
-    completed_days = 0
-    if workers == 1:
-        for chunk in chunks:
-            partial, names, count = process_date_chunk(
-                chunk,
-                specifications,
-                lat_order_3d,
-                lon_order_3d,
-                lat_order_pp,
-                lon_order_pp,
-                args.soil_layer,
-            )
-            merge_partial(partial, names)
-            completed_days += count
-            print(f'Processed {completed_days}/{len(common_dates)} matched days', flush=True)
-    else:
-        context = mp.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
-            futures = [
-                executor.submit(
-                    process_date_chunk,
-                    chunk,
-                    specifications,
-                    lat_order_3d,
-                    lon_order_3d,
-                    lat_order_pp,
-                    lon_order_pp,
-                    args.soil_layer,
-                )
-                for chunk in chunks
-            ]
-            for future in as_completed(futures):
-                partial, names, count = future.result()
-                merge_partial(partial, names)
-                completed_days += count
-                print(f'Processed {completed_days}/{len(common_dates)} matched days', flush=True)
-
-    seasonal = {}
-    for specification in specifications:
-        name = specification["name"]
-        seasonal[name] = {}
-        for season in SEASONS:
-            source = accumulators[name][season]
-            mean_3d = np.full(source["count"].shape, np.nan)
-            mean_pp = np.full(source["count"].shape, np.nan)
-            np.divide(source['sum_3d'], source['count'], out=mean_3d, where=source['count'] > 0)
-            np.divide(source['sum_pp'], source['count'], out=mean_pp, where=source['count'] > 0)
-            seasonal[name][season] = {'three_d': mean_3d, 'pp': mean_pp, 'difference': mean_3d - mean_pp}
-
-    # Follow the snow-domain screening used by Hao et al. Build one mask from
-    # annual mean FSNO and apply the same spatial footprint to every season.
-    # Pixels remain when either simulation has annual FSNO >= 0.05.
-    if "fsno" in seasonal:
-        annual_sum_3d = np.zeros_like(accumulators['fsno'][next(iter(SEASONS))]['sum_3d'])
-        annual_sum_pp = np.zeros_like(annual_sum_3d)
-        annual_count = np.zeros_like(accumulators['fsno'][next(iter(SEASONS))]['count'])
-        for season in SEASONS:
-            annual_sum_3d += accumulators["fsno"][season]["sum_3d"]
-            annual_sum_pp += accumulators["fsno"][season]["sum_pp"]
-            annual_count += accumulators["fsno"][season]["count"]
-
-        annual_fsno_3d = np.full(annual_count.shape, np.nan)
-        annual_fsno_pp = np.full(annual_count.shape, np.nan)
-        np.divide(annual_sum_3d, annual_count, out=annual_fsno_3d, where=annual_count > 0)
-        np.divide(annual_sum_pp, annual_count, out=annual_fsno_pp, where=annual_count > 0)
-        snow_mask = (
-            np.isfinite(annual_fsno_3d) & np.isfinite(annual_fsno_pp)
-            & (
-                (annual_fsno_3d >= SNOW_MASK_THRESHOLD) | (annual_fsno_pp >= SNOW_MASK_THRESHOLD)
-            )
-        )
-        print(
-            f"Annual snow mask: retained {np.count_nonzero(snow_mask):,}/"
-            f"{snow_mask.size:,} pixels (annual FSNO >= "
-            f"{SNOW_MASK_THRESHOLD:g} in either simulation)",
-            flush=True,
-        )
-
-        for season in SEASONS:
-            for snow_name in SNOW_MASKED_VARIABLES:
-                if snow_name not in seasonal:
-                    continue
-                for field in ("three_d", "pp", "difference"):
-                    seasonal[snow_name][season][field] = np.where(snow_mask, seasonal[snow_name][season][field], np.nan)
+def read_seasonal_means(args, specifications, mapping_data):
+    lon, lat, mappings = mapping_data
+    height, width = len(lat), len(lon)
+    gb = height*width*len(specifications)*4*3*4/1e9
+    print(f"Seasonal arrays ~{gb:.2f} GB before plotting", flush=True)
+    seasonal = {s["name"]: {season: {field: np.full((height,width),np.nan,dtype=np.float32) for field in ("three_d","pp")} for season in SEASONS} for s in specifications}
+    annual = {run: np.full((height,width),np.nan,dtype=np.float32) for run in mappings} if any(s["name"] == "fsno" for s in specifications) else {}
+    tasks = [(args,cid,specifications,run) for run,mapping in mappings.items() for cid in mapping]
+    signature_ref = None
+    with ProcessPoolExecutor(max_workers=min(max(1,args.workers),len(tasks)), mp_context=mp.get_context("spawn")) as pool:
+        for run, cid, means, signature in pool.map(process_cid,tasks):
+            if signature_ref is None:
+                signature_ref = signature
+            elif signature != signature_ref:
+                raise ValueError(f"{run} CID {cid}: selected timestamps differ across domain/runs")
+            pos, raw_labels = mappings[run][cid]
+            labels = raw_labels.astype(np.int64)-args.hru_base
+            for name, m in means.items():
+                if np.any(labels < 0) or np.any(labels >= m.shape[-1]):
+                    raise ValueError(f"{run} CID {cid}: invalid HRU labels for {name}; check --hru-base")
+                if name == "annual_fsno":
+                    annual[run].ravel()[pos] = m[labels]
+                else:
+                    for i, season in enumerate(SEASONS):
+                        seasonal[name][season][run].ravel()[pos] = m[i,labels]
+            print(f"{run} CID {cid} reconstructed",flush=True)
+    if annual:
+        x,y = annual["three_d"],annual["pp"]
+        keep = np.isfinite(x) & np.isfinite(y) & ((x >= SNOW_MASK_THRESHOLD) | (y >= SNOW_MASK_THRESHOLD))
+        for name in SNOW_MASKED_VARIABLES:
+            if name in seasonal:
+                for fields in seasonal[name].values():
+                    for arr in fields.values():
+                        arr[~keep] = np.nan
+        del annual, x, y, keep
+    for seasons in seasonal.values():
+        for fields in seasons.values():
+            fields["difference"] = fields["three_d"] - fields["pp"]
     return lon, lat, seasonal
 
 
@@ -496,7 +384,8 @@ def plot_maps(lon, lat, seasonal, specifications, output, dpi, border):
     if border < 0:
         raise ValueError("--border must be zero or greater")
 
-    extent = [float(np.nanmin(lon)), float(np.nanmax(lon)), float(np.nanmin(lat)), float(np.nanmax(lat))]
+    dx, dy = abs(lon[1]-lon[0]), abs(lat[1]-lat[0])
+    extent = [lon.min()-dx/2, lon.max()+dx/2, lat.min()-dy/2, lat.max()+dy/2]
 
     # Frame the figure around the union of valid pixels, with a small border.
     valid_domain = None
@@ -511,22 +400,22 @@ def plot_maps(lon, lat, seasonal, specifications, output, dpi, border):
     valid_rows, valid_columns = np.where(valid_domain)
     valid_x = lon[valid_columns]
     valid_y = lat[valid_rows]
-    xmin, xmax = float(np.nanmin(valid_x)), float(np.nanmax(valid_x))
-    ymin, ymax = float(np.nanmin(valid_y)), float(np.nanmax(valid_y))
+    xmin, xmax = float(np.nanmin(valid_x))-dx/2, float(np.nanmax(valid_x))+dx/2
+    ymin, ymax = float(np.nanmin(valid_y))-dy/2, float(np.nanmax(valid_y))+dy/2
     pad_x = border * max(xmax - xmin, np.finfo(float).eps)
     pad_y = border * max(ymax - ymin, np.finfo(float).eps)
     plot_xlim = (xmin - pad_x, xmax + pad_x)
     plot_ylim = (ymin - pad_y, ymax + pad_y)
 
-    fig, axes = plt.subplots(2, 4, figsize=(20, 9), sharex=False, sharey=False)
+    fig, axes = plt.subplots(len(specifications), 4, figsize=(20, 4.5 * len(specifications)), sharex=False, sharey=False, squeeze=False)
     cmap = plt.get_cmap("RdBu_r").copy()
-    # Keep excluded/non-snow pixels visually quiet, as in the paper figures.
-    cmap.set_bad("0.94")
+    # Show excluded pixels in white, including the margin outside valid data.
+    cmap.set_bad("white")
     fig.subplots_adjust(left=0.045, right=0.94, bottom=0.07, top=0.97, wspace=0.1, hspace=0.3)
 
     for row, specification in enumerate(specifications):
         name = specification["name"]
-        display_name = "swdn" if name == "swdn_3d" else name
+        display_name = {"swdn_3d": "swdn", "lwdn_3d": "lwdn"}.get(name, name)
         unit = specification["unit"]
         differences = [seasonal[name][season]["difference"] for season in SEASONS]
         # Use a fixed paper-style range when defined. Values outside the range
@@ -538,7 +427,7 @@ def plot_maps(lon, lat, seasonal, specifications, output, dpi, border):
             axis = axes[row, column]
             image = axis.imshow(
                 np.ma.masked_invalid(seasonal[name][season]["difference"]),
-                origin="lower",
+                origin="upper",
                 extent=extent,
                 cmap=cmap,
                 norm=norm,
@@ -546,9 +435,11 @@ def plot_maps(lon, lat, seasonal, specifications, output, dpi, border):
                 resample=False,
                 aspect="equal",
             )
-            axis.set_title(f"{display_name} – {season}",fontweight="bold",)
+            #axis.set_title(f"{display_name} – {season}",fontweight="bold",)
+            axis.set_title(f"({chr(97 + row * 4 + column)}) {display_name} – {season}", fontweight="bold")
             axis.set_xlabel("Longitude [°]")
             axis.set_ylabel("Latitude [°]")
+            axis.set_facecolor("white")
             axis.set_xlim(plot_xlim)
             axis.set_ylim(plot_ylim)
 
@@ -570,7 +461,7 @@ def plot_maps(lon, lat, seasonal, specifications, output, dpi, border):
 
 def plot_histograms(seasonal, specifications, output, dpi):
     """Plot two variables (rows) across four seasonal histograms (columns)."""
-    fig, axes = plt.subplots(2, 4, figsize=(20, 9))
+    fig, axes = plt.subplots(len(specifications), 4, figsize=(20, 4.5 * len(specifications)), squeeze=False)
 
     for row, specification in enumerate(specifications):
         name = specification["name"]
@@ -586,8 +477,29 @@ def plot_histograms(seasonal, specifications, output, dpi):
             difference, md, mad, rmse, correlation, n_valid = metrics(
                 seasonal[name][season]["three_d"], seasonal[name][season]["pp"]
             )
+
+            # Percentage change for all variables, relative to PP.
+            values_3d = seasonal[name][season]["three_d"]
+            values_pp = seasonal[name][season]["pp"]
+
+            valid_pct = np.isfinite(values_3d) & np.isfinite(values_pp)
+
+            delta_pct_text = "\nΔ% = NA"
+
+            if np.any(valid_pct):
+                pp_values = values_pp[valid_pct]
+                differences = values_3d[valid_pct] - pp_values
+
+                denominator = np.sum(pp_values)
+                scale = np.sum(np.abs(pp_values))
+
+                # Avoid unstable percentages from cancellation or near-zero PP means.
+                if scale > 0 and abs(denominator) > 1e-6 * scale:
+                    delta_pct = 100.0 * np.sum(differences) / denominator
+                    delta_pct_text = f"\nΔ% = {delta_pct:+.2f}%"
+
             if n_valid == 0:
-                axis.set_title(f"{season}: no valid pixels")
+                axis.set_title(f"({chr(97 + row * 4 + column)}) {season}: no valid pixels")
                 axis.axis("off")
                 continue
 
@@ -610,7 +522,7 @@ def plot_histograms(seasonal, specifications, output, dpi):
                     f"MAD = {mad:.3g}\n"
                     f"RMSE = {rmse:.3g}\n"
                     f"r = {correlation_text}\n"
-                    f"n = {n_valid:,}"
+                    f"n = {n_valid:,}{delta_pct_text}"
                 ),
                 transform=axis.transAxes,
                 ha="right",
@@ -618,8 +530,9 @@ def plot_histograms(seasonal, specifications, output, dpi):
                 fontsize=10,
                 bbox={'boxstyle': 'round', 'facecolor': 'lightgray', 'edgecolor': 'black', 'alpha': 0.6},
             )
-            if row == 0:
-                axis.set_title(season)
+            #if row == 0:
+             #   axis.set_title(season)
+            axis.set_title(f"({chr(97 + row * 4 + column)}) {season}", fontweight="bold")
             if column == 0:
                 axis.set_ylabel(f"{display_name}\nProbability density")
             axis.set_xlabel(f"3D − PP [{unit}]")
@@ -656,22 +569,37 @@ def main():
         variable_name
         for _, first_name, second_name in selected_pairs
         for variable_name in (first_name, second_name)
+        if variable_name is not None
     }
     specifications = tuple((item for item in VARIABLES if item['name'] in variable_names))
     specification_by_name = {item["name"]: item for item in specifications}
     os.makedirs(args.outdir, exist_ok=True)
-    lon, lat, seasonal = read_seasonal_means(args, specifications)
+    metrics_rows = []
+    mapping_data = read_mapping(args)
 
     for pair_name, first_name, second_name in selected_pairs:
-        pair_specifications = (specification_by_name[first_name], specification_by_name[second_name])
-        suffix = f"{pair_name}_{args.start_year}_{args.end_year}"
+        pair_specifications = tuple(specification_by_name[name] for name in (first_name, second_name) if name is not None)
+        read_specs = pair_specifications
+        if "swe" in (first_name, second_name) and "fsno" not in (first_name, second_name):
+            read_specs += (next(v for v in VARIABLES if v["name"] == "fsno"),)
+        lon, lat, seasonal = read_seasonal_means(args, read_specs, mapping_data)
+        suffix = f"90m_{pair_name}_{args.start_year}_{args.end_year}"
         map_output = os.path.join(args.outdir, f'seasonal_3D_minus_PP_maps_{suffix}.png')
         histogram_output = os.path.join(args.outdir, f'seasonal_3D_minus_PP_histograms_{suffix}.png')
         plot_maps(lon, lat, seasonal, pair_specifications, map_output, args.dpi, args.border)
         plot_histograms(seasonal, pair_specifications, histogram_output, args.dpi)
 
-    metrics_output = os.path.join(args.outdir, f'seasonal_3D_minus_PP_metrics_{args.start_year}_{args.end_year}.csv')
-    write_metrics(seasonal, specifications, metrics_output)
+        for spec in pair_specifications:
+            name = spec["name"]
+            for season in SEASONS:
+                _, md, mad, rmse, corr, n = metrics(seasonal[name][season]["three_d"], seasonal[name][season]["pp"])
+                metrics_rows.append([name, season, spec["unit"], md, mad, rmse, corr, n])
+        del seasonal
+    metrics_output = os.path.join(args.outdir, f'seasonal_3D_minus_PP_90m_metrics_{args.start_year}_{args.end_year}.csv')
+    with open(metrics_output, "w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["variable", "season", "unit", "MD", "MAD", "RMSE", "r", "n"])
+        writer.writerows({(r[0],r[1]):r for r in metrics_rows}.values())
 
 
 if __name__ == "__main__":

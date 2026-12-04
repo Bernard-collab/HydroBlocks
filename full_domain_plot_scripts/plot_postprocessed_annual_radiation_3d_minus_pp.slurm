@@ -34,12 +34,12 @@ export MKL_NUM_THREADS=1
 REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
 SCRIPT="$REPO/full_domain_plot_scripts/plot_postprocessed_annual_radiation_3d_minus_pp.py"
 
-EDIR_3D=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint
-EDIR_PP=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint
-OUTDIR=/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS__midpoint/3D_minus_PP/Annual_Radiation
+EDIR_3D=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final
+EDIR_PP=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_pp_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final
+OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/3D_minus_PP/Annual_Radiation
 
 START_YEAR=2014
-END_YEAR=2016
+END_YEAR=2024
 
 cd "$REPO"
 mkdir -p "$OUTDIR"

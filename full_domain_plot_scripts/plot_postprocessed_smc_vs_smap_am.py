@@ -8,9 +8,8 @@ SMAP is spatially averaged from its 1-km EPSG:6933 grid onto the exact
 HydroBlocks postprocessed grid. Seasonal means use only paired, valid daily
 observations.
 
-Outputs (two figures and one CSV):
-  seasonal_06AM_HB_SMAP_maps_<years>.png
-  seasonal_06AM_HB_minus_SMAP_histograms_<years>.png
+Outputs (one combined figure and one CSV):
+  seasonal_06AM_HB_SMAP_combined_<years>.png
   seasonal_06AM_HB_minus_SMAP_metrics_<years>.csv
 """
 
@@ -27,6 +26,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.colors as colors
 import matplotlib.pyplot as plt
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 import netCDF4 as nc
 import numpy as np
 import rasterio
@@ -66,6 +66,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edir", required=True,
                         help="HydroBlocks 3D experiment directory")
+    parser.add_argument("--edir-pp", required=True, help="PP experiment directory")
     parser.add_argument("--smap-dir", required=True,
                         help="Directory containing daily NSIDC-0779 GeoTIFFs")
     parser.add_argument("--start-year", type=int, default=2016)
@@ -285,6 +286,7 @@ def empty_accumulators(shape):
     return {
         season: {
             "hb_sum": np.zeros(shape, dtype=np.float64),
+            "pp_sum": np.zeros(shape, dtype=np.float64),
             "smap_sum": np.zeros(shape, dtype=np.float64),
             "count": np.zeros(shape, dtype=np.uint32),
         }
@@ -292,16 +294,18 @@ def empty_accumulators(shape):
     }
 
 
-def accumulate_pair(accumulator, hb, smap):
-    valid = np.isfinite(hb) & np.isfinite(smap)
+def accumulate_pair(accumulator, hb, pp, smap):
+    valid = np.isfinite(hb) & np.isfinite(pp) & np.isfinite(smap)
+    accumulator["pp_sum"] += np.where(valid, pp, 0.0)
     accumulator["hb_sum"] += np.where(valid, hb, 0.0)
     accumulator["smap_sum"] += np.where(valid, smap, 0.0)
     accumulator["count"] += valid.astype(np.uint32)
 
 
 def initialize_worker(hb_files, variable_name, lon, lon_order, lat_order,
-                      hb_transform, hb_shape):
+                      hb_transform, hb_shape, pp_files, pp_lo, pp_la):
     """Initialize data shared by all date chunks handled by one worker."""
+    WORKER_STATE["read_pp"] = build_hb_reader(pp_files, variable_name, pp_lo, pp_la)
     WORKER_STATE["lon"] = lon
     WORKER_STATE["hb_transform"] = hb_transform
     WORKER_STATE["hb_shape"] = hb_shape
@@ -319,19 +323,20 @@ def process_chunk(items):
         hb = sample_hb_local_solar(
             date, WORKER_STATE["lon"], WORKER_STATE["read_hb"]
         )
-        if hb is None:
+        pp = sample_hb_local_solar(date, WORKER_STATE["lon"], WORKER_STATE["read_pp"])
+        if hb is None or pp is None:
             continue
 
         smap = read_smap_on_hb_grid(
             smap_path, WORKER_STATE["hb_transform"], WORKER_STATE["hb_shape"]
         )
-        if not np.any(np.isfinite(hb) & np.isfinite(smap)):
+        if not np.any(np.isfinite(hb) & np.isfinite(pp) & np.isfinite(smap)):
             continue
 
         season = next(
             name for name, months in SEASONS.items() if date.month in months
         )
-        accumulate_pair(accumulators[season], hb, smap)
+        accumulate_pair(accumulators[season], hb, pp, smap)
         used += 1
 
     return accumulators, used
@@ -339,7 +344,7 @@ def process_chunk(items):
 
 def merge_accumulators(total, partial):
     for season in SEASONS:
-        for key in ("hb_sum", "smap_sum", "count"):
+        for key in ("hb_sum", "pp_sum", "smap_sum", "count"):
             total[season][key] += partial[season][key]
 
 
@@ -348,6 +353,8 @@ def finalize_maps(accumulators):
     for season in SEASONS:
         item = accumulators[season]
         hb = np.full(item["count"].shape, np.nan, dtype=float)
+        pp = np.full(item["count"].shape, np.nan, dtype=float)
+        np.divide(item["pp_sum"], item["count"], out=pp, where=item["count"] > 0)
         smap = np.full(item["count"].shape, np.nan, dtype=float)
         np.divide(item["hb_sum"], item["count"], out=hb,
                   where=item["count"] > 0)
@@ -355,6 +362,7 @@ def finalize_maps(accumulators):
                   where=item["count"] > 0)
         maps[season] = {
             "hb": hb,
+            "pp": pp,
             "smap": smap,
             "difference": hb - smap,
             "daily_count": item["count"],
@@ -399,7 +407,7 @@ def full_limits(all_maps):
     return float(np.min(all_moisture)), float(np.max(all_moisture)), maximum_difference
 
 
-def plot_maps(lon, lat, all_maps, output, dpi):
+def plot_maps(lon, lat, all_maps, output, dpi, bins):
     minimum, maximum, difference_limit = full_limits(all_maps)
     moisture_norm = colors.Normalize(vmin=minimum, vmax=maximum)
     difference_norm = colors.TwoSlopeNorm(
@@ -410,16 +418,17 @@ def plot_maps(lon, lat, all_maps, output, dpi):
     moisture_cmap.set_bad("white")
     difference_cmap.set_bad("white")
 
-    fig, axes = plt.subplots(4, 3, figsize=(15, 19), sharex=True, sharey=True)
+    fig, axes = plt.subplots(4, 4, figsize=(20, 19), gridspec_kw={"width_ratios": [1.2, 1.2, 1.2, 1.0]})
+    metric_rows = []
     for row, season in enumerate(SEASONS):
         item = all_maps[season]
         panels = (
             (item["hb"], "HB-NMP 3D SMC", moisture_cmap,
-             moisture_norm, "Soil moisture [m³/m³]"),
+             moisture_norm, "SMC [m³/m³]"),
             (item["smap"], "SMAP SMC", moisture_cmap,
-             moisture_norm, "Soil moisture [m³/m³]"),
-            (item["difference"], "HB-NMP 3D − SMAP", difference_cmap,
-             difference_norm, "ΔSMC [m³/m³]"),
+             moisture_norm, "SMC [m³/m³]"),
+            (item["difference"], "3D − SMAP", difference_cmap,
+             difference_norm, r"$\Delta$SMC [m³/m³]"),
         )
         for column, (values, title, cmap, norm, label) in enumerate(panels):
             axis = axes[row, column]
@@ -427,57 +436,58 @@ def plot_maps(lon, lat, all_maps, output, dpi):
                 lon, lat, values, cmap=cmap, norm=norm, shading="auto"
             )
             axis.set_title(f"{season}: {title}", fontweight="bold")
-            axis.set_xlabel("Longitude")
-            axis.set_ylabel("Latitude")
-            fig.colorbar(image, ax=axis, label=label, shrink=0.86)
+            axis.set_xlabel("Longitude [°]")
+            axis.set_ylabel("Latitude [°]")
+            axis.set_xticks(np.arange(-114, -103, 2))
+            axis.set_yticks(np.arange(34, 45, 2))
+            axis.set_aspect("equal")
+            divider = make_axes_locatable(axis)
+            cax = divider.append_axes("right", size="5%", pad=0.08)
+            fig.colorbar(image, cax=cax, label=label)
+        metric_rows.append(draw_histogram(axes[row, 3], season, all_maps, bins))
 
-    #fig.suptitle(f"Seasonal Surface Soil Moisture — {PASS_DESCRIPTION}", fontsize=20, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.985))
-    fig.savefig(output, dpi=dpi, bbox_inches="tight", facecolor="white")
-    plt.close(fig)
-    print(f"Saved: {output}", flush=True)
-
-
-def plot_histograms(all_maps, output, dpi, bins):
-    fig, axes = plt.subplots(2, 2, figsize=(11, 9))
-    axes = axes.ravel()
-    metric_rows = []
-
-    for axis, season in zip(axes, SEASONS):
-        item = all_maps[season]
-        difference, md, mad, rmse, correlation, n = paired_metrics(
-            item["hb"], item["smap"]
-        )
-        metric_rows.append((season, md, mad, rmse, correlation, n))
-        if n == 0:
-            axis.set_title(f"{season}: no paired pixels", fontweight="bold")
-            axis.axis("off")
-            continue
-        axis.hist(difference, bins=bins, density=True)
-        axis.axvline(md, color="darkred", linestyle="dashed", linewidth=4)
-        correlation_text = f"{correlation:.3f}" if np.isfinite(correlation) else "NA"
-        axis.text(
-            0.98, 0.98,
-            f"MD = {md:.3f} m³/m³\n"
-            f"MAD = {mad:.3f} m³/m³\n"
-            f"RMSE = {rmse:.3f} m³/m³\n"
-            f"r = {correlation_text}\n"
-            f"n = {n:,}",
-            transform=axis.transAxes, ha="right", va="top",
-            fontsize=10,
-            bbox={"boxstyle": "round", "facecolor": "lightgray",
-                  "edgecolor": "black", "alpha": 0.6},
-        )
-        axis.set_title(season, fontweight="bold")
-        axis.set_xlabel("HB-NMP 3D − SMAP SMC [m³/m³]")
-        axis.set_ylabel("Probability density")
-
-    #fig.suptitle(f"Seasonal SMC Difference Distributions — {PASS_DESCRIPTION}", fontsize=19, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.tight_layout(w_pad=0.3)
     fig.savefig(output, dpi=dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     print(f"Saved: {output}", flush=True)
     return metric_rows
+
+
+def draw_histogram(axis, season, all_maps, bins):
+    item = all_maps[season]
+    difference, md, mad, rmse, correlation, n = paired_metrics(
+        item["hb"], item["smap"]
+    )
+    metrics = (season, md, mad, rmse, correlation, n)
+    if n == 0:
+        axis.set_title(f"{season}: no paired pixels", fontweight="bold")
+        axis.axis("off")
+        return metrics
+    pp_difference, *_ = paired_metrics(item["pp"], item["smap"])
+    edges = np.histogram_bin_edges(np.concatenate((difference, pp_difference)), bins=bins)
+    axis.hist(difference, bins=edges, density=True, color="C0", label="3D − SMAP")
+    density, _ = np.histogram(pp_difference, bins=edges, density=True)
+    axis.plot((edges[:-1] + edges[1:]) / 2, density, color="gray", linewidth=2, label="PP − SMAP")
+    axis.legend(loc="upper left", fontsize=9, frameon=False)
+    axis.axvline(md, color="darkred", linestyle="dashed", linewidth=4)
+    correlation_text = f"{correlation:.3f}" if np.isfinite(correlation) else "NA"
+    axis.text(
+        0.98, 0.98,
+        f"MD = {md:.3f}\n"
+        f"MAD = {mad:.3f}\n"
+        f"RMSE = {rmse:.3f}\n"
+        f"r = {correlation_text}\n"
+        f"n = {n:,}",
+        transform=axis.transAxes, ha="right", va="top",
+        fontsize=10,
+        bbox={"boxstyle": "round", "facecolor": "lightgray",
+              "edgecolor": "black", "alpha": 0.6},
+    )
+    axis.set_title(season, fontweight="bold")
+    axis.set_xlabel(r"$\Delta$SMC [m³/m³]")
+    axis.set_ylabel("Probability density")
+
+    return metrics
 
 
 def main():
@@ -500,6 +510,12 @@ def main():
     lon, lat, lon_order, lat_order, hb_transform = initialize_hb_grid(
         next(iter(hb_files.values())), args.variable
     )
+    pp_folder = os.path.join(args.edir_pp, "postprocess", "output_dir")
+    pp_files = discover_hb_files(pp_folder, args.start_year, args.end_year)
+    plon, plat, pp_lo, pp_la, _ = initialize_hb_grid(next(iter(pp_files.values())), args.variable)
+    if not (np.array_equal(lon, plon) and np.array_equal(lat, plat)):
+        raise ValueError("3D and PP grids differ")
+    print(f"PP daily files: {len(pp_files)}", flush=True)
     accumulators = empty_accumulators((len(lat), len(lon)))
 
     print(f"HydroBlocks daily files: {len(hb_files)}", flush=True)
@@ -519,7 +535,7 @@ def main():
         initializer=initialize_worker,
         initargs=(
             hb_files, args.variable, lon, lon_order, lat_order,
-            hb_transform, (len(lat), len(lon)),
+            hb_transform, (len(lat), len(lon)), pp_files, pp_lo, pp_la,
         ),
     ) as executor:
         futures = [executor.submit(process_chunk, chunk) for chunk in chunks]
@@ -532,29 +548,24 @@ def main():
     all_maps = finalize_maps(accumulators)
     year_label = f"{args.start_year}_{args.end_year}"
 
-    map_output = os.path.join(
-        output_directory, f"seasonal_06AM_HB_SMAP_maps_{year_label}.png"
+    combined_output = os.path.join(
+        output_directory, f"seasonal_06AM_HB_SMAP_combined_{year_label}.png"
     )
-    histogram_output = os.path.join(
-        output_directory, f"seasonal_06AM_HB_minus_SMAP_histograms_{year_label}.png"
-    )
-    plot_maps(lon, lat, all_maps, map_output, args.dpi)
-    metrics = plot_histograms(all_maps, histogram_output, args.dpi, args.bins)
+    metrics = plot_maps(lon, lat, all_maps, combined_output, args.dpi, args.bins)
 
-    csv_rows = [
-        {
-            "pass": "06AM",
-            "description": PASS_DESCRIPTION,
-            "season": season,
-            "MD_m3_m3": md,
-            "MAD_m3_m3": mad,
-            "RMSE_m3_m3": rmse,
-            "correlation_r": correlation,
-            "valid_spatial_pixels_n": n,
-            "paired_daily_files_used": used,
-        }
-        for season, md, mad, rmse, correlation, n in metrics
-    ]
+    csv_rows = []
+    for season, item in all_maps.items():
+        for label, key in (("3D", "hb"), ("PP", "pp")):
+            x, o = item[key], item["smap"]
+            valid = np.isfinite(x) & np.isfinite(o)
+            d, md, mad, rmse, r, n = paired_metrics(x, o)
+            denominator = np.sum(o[valid])
+            csv_rows.append(dict(season=season, model=label,
+                mean_model=np.mean(x[valid]) if n else np.nan,
+                mean_obs=np.mean(o[valid]) if n else np.nan,
+                MD=md, MAD=mad, RMSE=rmse, r=r, n=n,
+                delta_pct=100*np.sum(d)/denominator if denominator > 0 else np.nan,
+                pass_description=PASS_DESCRIPTION, paired_daily_files_used=used))
 
     csv_output = os.path.join(
         output_directory, f"seasonal_06AM_HB_minus_SMAP_metrics_{year_label}.csv"

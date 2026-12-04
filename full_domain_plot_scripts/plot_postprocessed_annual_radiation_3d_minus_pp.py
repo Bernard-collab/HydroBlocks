@@ -24,115 +24,29 @@ import numpy as np
 FIELDS=(('swdn','SWDN'),('swnet','SWNET'),('rnet','Net radiation'))
 
 def axis_index(dimensions, candidates):
-
     lowered = [name.lower() for name in dimensions]
-
-    for candidate in candidates:
-
-        if candidate in lowered:
-
-            return lowered.index(candidate)
-
-    return None
+    return next((lowered.index(name) for name in candidates if name in lowered), None)
 
 
-
-
-
-def read_time_lat_lon(variable, soil_layer):
-
-    """Read a variable as (time, lat, lon), selecting extra axes if present."""
-
+def read_time_lat_lon(variable):
+    """Read (time, lat, lon), selecting index 0 on any additional axes."""
     dimensions = list(variable.dimensions)
-
-    time_axis = axis_index(dimensions, ("time", "t"))
-
-    lat_axis = axis_index(dimensions, ("lat", "latitude", "y"))
-
-    lon_axis = axis_index(dimensions, ("lon", "longitude", "x"))
-
-    if None in (time_axis, lat_axis, lon_axis):
-
-        raise ValueError(
-
-            f"Cannot identify time/latitude/longitude axes for "
-
-            f"{variable.name}: {variable.dimensions}"
-
-        )
-
-    selection = []
-
-    retained_dimensions = []
-
-    for axis, name in enumerate(dimensions):
-
-        if axis in (time_axis, lat_axis, lon_axis):
-
-            selection.append(slice(None))
-
-            retained_dimensions.append(name)
-
-        else:
-
-            if soil_layer < 0 or soil_layer >= variable.shape[axis]:
-
-                raise IndexError(
-
-                    f"Requested layer {soil_layer} exceeds axis {name} of "
-
-                    f"{variable.name}, whose size is {variable.shape[axis]}"
-
-                )
-
-            selection.append(soil_layer)
-
-    data = np.ma.asarray(variable[tuple(selection)], dtype=float).filled(np.nan)
-
-    time_axis = axis_index(retained_dimensions, ("time", "t"))
-
-    lat_axis = axis_index(retained_dimensions, ("lat", "latitude", "y"))
-
-    lon_axis = axis_index(retained_dimensions, ("lon", "longitude", "x"))
-
-    return np.transpose(data, (time_axis, lat_axis, lon_axis))
-
-
-
+    aliases = (("time", "t"), ("lat", "latitude", "y"), ("lon", "longitude", "x"))
+    axes = [axis_index(dimensions, names) for names in aliases]
+    if None in axes:
+        raise ValueError(f"Cannot identify time/latitude/longitude axes for {variable.name}: {variable.dimensions}")
+    selection = tuple(slice(None) if i in axes else 0 for i in range(variable.ndim))
+    retained = [name for i, name in enumerate(dimensions) if i in axes]
+    data = np.ma.asarray(variable[selection], dtype=float).filled(np.nan)
+    return np.transpose(data, [axis_index(retained, names) for names in aliases])
 
 
 def read_coordinates(dataset):
-
-    lon_name = next(
-
-        (name for name in ("lon", "longitude", "x") if name in dataset.variables),
-
-        None,
-
-    )
-
-    lat_name = next(
-
-        (name for name in ("lat", "latitude", "y") if name in dataset.variables),
-
-        None,
-
-    )
-
+    lon_name = next((n for n in ("lon", "longitude", "x") if n in dataset.variables), None)
+    lat_name = next((n for n in ("lat", "latitude", "y") if n in dataset.variables), None)
     if lon_name is None or lat_name is None:
-
         raise KeyError("Postprocessed files must contain lon and lat coordinates")
-
-    return (
-
-        np.asarray(dataset.variables[lon_name][:], dtype=float),
-
-        np.asarray(dataset.variables[lat_name][:], dtype=float),
-
-    )
-
-
-
+    return tuple(np.asarray(dataset.variables[n][:], dtype=float) for n in (lon_name, lat_name))
 
 
 def list_days(experiment,year):
@@ -153,7 +67,7 @@ def read_chunk(task):
                     raise ValueError(f'Grid changes on {key}')
                 fields=[]
                 for name in ('swdn_3d','swnet','lwnet'):
-                    v=read_time_lat_lon(ds.variables[name],0)
+                    v=read_time_lat_lon(ds.variables[name])
                     v=v[:,iy][:,:,ix]
                     fields.append(np.where(np.isfinite(v)&(v>-9000),v,np.nan))
                 if len({v.shape for v in fields})!=1:raise ValueError(f'Component shape mismatch on {key}')
@@ -180,7 +94,7 @@ def read_chunk(task):
 
 def draw(year,lon,lat,mean3,meanp,outdir,dpi,bins):
     plt.rcParams.update({'font.family':'DejaVu Sans','font.size':11,'axes.titlesize':14})
-    fig,axes=plt.subplots(2,3,figsize=(16,9),layout='constrained',height_ratios=[1.2,1])
+    fig,axes=plt.subplots(2,3,figsize=(16,9),constrained_layout=True,gridspec_kw={'height_ratios':[1.2,1]})
     rows=[]
     for k,(name,label) in enumerate(FIELDS):
         diff=mean3[k]-meanp[k]
@@ -206,9 +120,9 @@ def draw(year,lon,lat,mean3,meanp,outdir,dpi,bins):
         hax.hist(z,bins=edges,density=True,histtype='stepfilled',color='#4285a4',alpha=.18)
         hax.hist(z,bins=edges,density=True,histtype='step',color='#1b5368',linewidth=1.8)
         hax.axvline(0,color='0.3',linewidth=1)
-        hax.axvline(md,color='#b64b30',linestyle='--',linewidth=1.8,label='Mean difference')
+        hax.axvline(md,color='#b64b30',linestyle='--',linewidth=1.8)
         hax.set(xlabel='Annual mean 3D − PP [W m$^{-2}$]',ylabel='Probability density',xlim=(-limit,limit))
-        hax.spines[['top','right']].set_visible(False)
+        for side in ('top','right'): hax.spines[side].set_visible(False)
         hax.text(.97,.97,f'MD = {md:.2f}\nMAD = {mad:.2f}\nRMSE = {rmse:.2f}\nr = {r:.3f}\nn = {z.size:,}',transform=hax.transAxes,ha='right',va='top',fontsize=10,bbox=dict(facecolor='white',edgecolor='0.8',alpha=.9))
         rows.append([year,name,'W m-2',md,mad,rmse,r,z.size,float(z.min()),float(z.max())])
     fig.suptitle(f'Annual radiation differences · {year}\nNet radiation = SWNET - LWNET',fontsize=17,fontweight='bold')

@@ -1,13 +1,13 @@
 {
   "rdir": "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado",
-  "experiment": "MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test_forcing_midpoint",
+  "experiment": "MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new",
   "startdate": {
     "year": 2014,
     "month": 1,
     "day": 1
   },
   "enddate": {
-    "year": 2016,
+    "year": 2024,
     "month": 12,
     "day": 28
   },
@@ -53,6 +53,7 @@
     "iopt_inf": 2,
     "iopt_rad": 1,
     "iopt_3drad": 2,
+    "iopt_swelev": 1,
     "iopt_solar_midpoint": 1,
     "iopt_alb": 2,
     "iopt_snf": 3,
@@ -134,6 +135,9 @@
       "t2mb",
       "swdn",
       "swdn_3d",
+      "swdn_3d_dir",
+      "swdn_3d_dif",
+      "swdn_3d_refl",
       "swnet",
       "lwdn",
       "lwdn_3d",
@@ -159,24 +163,21 @@
     "vars": [
       "trad",
       "swe",
-      "snowh",
       "fsno",
+      "swdn",
       "swdn_3d",
       "swnet",
       "lwdn_3d",
       "lwnet",
       "smc",
-      "totsmc",
       "cosz",
       "salb",
       "sh",
       "lh",
       "qsurface",
       "runoff",
-      "qsnow",
-      "t2mb",
-      "t2mv",
-      "tv"
+      "azimuth"
+
     ]
   }
 }

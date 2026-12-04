@@ -35,8 +35,8 @@ echo "Python version: $("$CONDA_PREFIX/bin/python" --version)"
 echo "Script: $SCRIPT"
 
 "$CONDA_PREFIX/bin/python" "$SCRIPT" \
-  --edir "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test" \
-  --out "/projects/battobrah@xsede.org/Full_HB_NOAH_MP_PLOTS/new_3d_full_domain_res_terrain_plot_11yr_100hru.png" \
+  --edir "/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final_new" \
+  --out "/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/new_Final_full_domain_res_terrain_plot_11yr_50hru.png" \
   --cols 2 \
   --buffer 0 \
   --border 0.02 \

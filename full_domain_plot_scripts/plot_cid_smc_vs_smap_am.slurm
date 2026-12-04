@@ -36,11 +36,13 @@ REPO=/home/battobrah@xsede.org/HydroBlocks_Enrico_dev
 
 SCRIPT="$REPO/plot_cid_smc_vs_smap_am.py"
 
-EDIR=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_test
+EDIR=/scratch/alpine/battobrah@xsede.org/Rice_NMT_Snow/upper_colorado/experiments/simulations/MSWX_3h_Snow_Project3_3d_upper_colorado_11yr_50hru_full_domain_downscaled_forcing_elevation_area_correction_midpoint_final
 
 SMAP_DIR="/scratch/alpine/battobrah@xsede.org/HB_NMP_full_domain_comparison_data/smap_domain_extract"
 
 OUTDIR=/scratch/alpine/battobrah@xsede.org/HydroBlocks_Enrico_dev/validation_plots/SMAP_comparison_cid
+OUTDIR=/projects/battobrah@xsede.org/Final_Full_HB_NOAH_MP_PLOTS/SMAP_comparison
+
 
 cd "$REPO"
 
